@@ -1,4 +1,4 @@
-import { parsePlaylist } from './parsers.js';
+import { isHls, readPlaylist, streamUrl } from './parsers.mjs';
 
 console.log('🚀 [RENDERER] 렌더러 파일 로드됨');
 console.log('Window innerHeight:', window.innerHeight);
@@ -73,7 +73,6 @@ const openBtn = document.getElementById('openBtn');
 let searchInput;
 let savedPlaylists = [];
 
-let channels = [];
 let groups = [];
 // favorites stored as an object map in localStorage: { [url]: { name, group, addedAt, tvgId } }
 let favorites = new Map();
@@ -91,18 +90,18 @@ function saveFavorites() {
 }
 loadFavorites();
 let currentGroup = 'All';
-let currentHls = null;
-let currentVideo = null;
 let currentPlayingUrl = null;
-let currentRetryTimer = null;
-let isRetrying = false;
+let activePlayback;
 const HLS_MAX_RETRIES = 3;
 const HLS_BASE_DELAY_MS = 1500;
 
-// MPV Player Support
-let useMpvPlayer = false;
-let currentMpv = null;
-let mpvInitialized = false;
+function playbackPreferences() {
+  return {
+    mode: localStorage.getItem('playbackMode') || 'auto',
+    hardware: localStorage.getItem('hevcHardware') !== '0',
+    mpvFallback: localStorage.getItem('mpvFallback') === '1'
+  };
+}
 
 // Sidebar navigation
 let sidebarView = 'main'; // 'main' or 'channels'
@@ -145,60 +144,51 @@ function ensureFixedSidebarToggle() {
 let selectedPlaylistId = null;
 let selectedPlaylistName = null;
 let playlistChannels = [];
-async function ensureHlsAvailable(needHls) {
-  if (needHls && !window.Hls) {
-    // HLS.js already loaded in index.html
-  }
-  return window.Hls;
+function importSummary({ imported, failed, unmatched, unavailable }) {
+  return `가져온 채널 ${imported}개 · 실패 ${failed}개 · 매칭 실패 ${unmatched}개 · 재생 불가 ${unavailable}개`;
 }
 
 async function openClickHandler() {
   if (window._openClickInProgress) return;
   window._openClickInProgress = true;
   try {
-    const res = await window.electronAPI.openFile();
-    if (res.canceled) return;
-
-    // the file dialog returns an array of { path, content }
-    // load the channels into the current session and **also save the
-    // playlists so the button behaves like "플레이리스트 추가" rather
-    // than a one‑off viewer.
-    channels = [];
-    for (const f of res.files) {
-      const parsed = parsePlaylist(f.content, f.path);
-      channels = channels.concat(parsed);
-
-      // save the playlist so it shows up in the sidebar
+    const result = await window.electronAPI.openFile();
+    if (result.canceled) return;
+    const totals = { imported: 0, failed: 0, unmatched: 0, unavailable: 0 };
+    const failures = [];
+    const added = [];
+    for (const file of result.files) {
+      const name = file.path.split(/[\\/]/).pop();
       try {
-        // derive a simple name from the filename
-        const parts = f.path.split(/[\\\/]/);
-        const name = parts[parts.length - 1] || f.path;
-        const saveRes = await window.electronAPI.playlistsAdd({ name, url: '', content: f.content });
-        if (saveRes && saveRes.ok) {
-          showToast(`플레이리스트 "${name}" 저장됨`, 'success');
-        }
-      } catch (e) {
-        console.warn('플레이리스트 저장 실패', e);
+        if (file.error) throw new Error(file.error);
+        const saved = await window.electronAPI.playlistsAdd({ name, url: '', content: file.content });
+        if (!saved.ok) throw new Error(saved.error);
+        added.push(saved);
+      } catch (error) {
+        failures.push(`${name}: ${error.message}`);
       }
     }
-
-    // reload the saved list so sidebar reflects any additions
+    for (const saved of added) {
+      const resolved = await window.electronAPI.playlistsChannels(saved.playlist.id);
+      for (const key of Object.keys(totals)) totals[key] += (resolved.stats || saved.stats)[key];
+    }
     await loadSavedPlaylists();
-
-    const needHls = channels.some(c => c.url && c.url.endsWith('.m3u8'));
-    try {
-      const h = await ensureHlsAvailable(needHls);
-      console.log('Hls module loaded', !!h);
-    } catch (e) { console.error('ensureHlsAvailable failed', e); }
+    await reloadSelectedChannels();
+    const suffix = failures.length ? ` · 파일 실패 ${failures.length}개 (${failures.join(', ')})` : '';
+    showToast(importSummary(totals) + suffix, failures.length ? 'error' : 'success', 7000);
     render();
-  } finally { window._openClickInProgress = false; }
+  } catch (error) {
+    showToast(`가져오기 실패: ${error.message}`, 'error');
+  } finally {
+    window._openClickInProgress = false;
+  }
 }
 
 function attachOpenBtn() {
   const btn = document.getElementById('openBtn');
   if (!btn) { console.warn('attachOpenBtn: openBtn not found'); return; }
   if (btn._attached) return; btn._attached = true;
-  btn.addEventListener('click', openClickHandler);
+  btn.addEventListener('click', showUrlModal);
   console.log('attachOpenBtn: handler attached');
 }
 attachOpenBtn();
@@ -314,7 +304,7 @@ async function showSettingsModal() {
     if (localStorage.getItem('autoRefreshMinutes') === opt.value) option.selected = true;
     refreshSelect.appendChild(option);
   });
-  const refreshLabel = document.createElement('label'); refreshLabel.textContent = t('autoRefreshM3U');
+  const refreshLabel = document.createElement('label'); refreshLabel.textContent = t('autoRefreshPlaylists');
   refreshRow.appendChild(refreshChk); refreshRow.appendChild(refreshLabel); refreshRow.appendChild(refreshSelect);
   body.appendChild(refreshRow);
 
@@ -413,14 +403,34 @@ async function showSettingsModal() {
   externalRow.appendChild(externalChk); externalRow.appendChild(externalLabel); externalRow.appendChild(playerSelect); externalRow.appendChild(playerPathInput);
   body.appendChild(externalRow);
 
-  // MPV player settings (NEW)
-  const mpvRow = document.createElement('div'); mpvRow.style.display='flex'; mpvRow.style.alignItems='center'; mpvRow.style.gap='8px'; mpvRow.style.marginTop='8px';
-  const mpvChk = document.createElement('input'); mpvChk.type='checkbox'; mpvChk.checked = localStorage.getItem('useMpvPlayer') === '1';
-  const mpvLabel = document.createElement('label'); mpvLabel.textContent = t('useMPVPlayer');
-  const mpvNote = document.createElement('small'); mpvNote.textContent = t('mpvNote'); mpvNote.style.display='block'; mpvNote.style.marginTop='4px'; mpvNote.style.color='var(--text-muted)'; mpvNote.style.fontSize='11px';
-  mpvRow.appendChild(mpvChk); mpvRow.appendChild(mpvLabel);
-  body.appendChild(mpvRow);
-  body.appendChild(mpvNote);
+  const prefs = playbackPreferences();
+  const modeLabel = document.createElement('label');
+  modeLabel.textContent = t('playbackMode', 'Playback mode');
+  const modeSelect = document.createElement('select');
+  modeSelect.add(new Option(t('playbackAuto', 'Automatic'), 'auto'));
+  modeSelect.add(new Option(t('playbackInternal', 'Prefer internal player'), 'internal'));
+  modeSelect.add(new Option(t('playbackMpv', 'Prefer external mpv'), 'mpv'));
+  modeSelect.value = prefs.mode;
+  modeLabel.append(' ', modeSelect);
+  body.appendChild(modeLabel);
+
+  const playbackToggle = (label, checked) => {
+    const row = document.createElement('label');
+    row.style.display = 'block';
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.checked = checked;
+    row.append(input, ' ', label);
+    body.appendChild(row);
+    return input;
+  };
+  const hardwareChk = playbackToggle(t('hevcHardware', 'HEVC hardware transcoding'), prefs.hardware);
+  const mpvFallbackChk = playbackToggle(t('mpvFallback', 'Allow automatic external mpv fallback'), prefs.mpvFallback);
+  const dependencies = document.createElement('small');
+  dependencies.style.color = 'var(--text-muted)';
+  dependencies.textContent = t('playbackDependencies',
+    'Hardware transcoding requires FFmpeg. External playback requires mpv.');
+  body.appendChild(dependencies);
 
   const actions = document.createElement('div'); actions.style.display='flex'; actions.style.gap='8px'; actions.style.marginTop='12px'; actions.style.justifyContent='flex-end';
   const restartBtn = document.createElement('button'); restartBtn.textContent = t('save'); restartBtn.className='primary'; restartBtn.onclick = async () => {
@@ -448,7 +458,9 @@ async function showSettingsModal() {
     localStorage.setItem('useExternalPlayer', externalChk.checked ? '1' : '0');
     localStorage.setItem('externalPlayerType', playerSelect.value || 'vlc');
     localStorage.setItem('externalPlayerPath', playerPathInput.value.trim() || '');
-    localStorage.setItem('useMpvPlayer', mpvChk.checked ? '1' : '0');
+    localStorage.setItem('playbackMode', modeSelect.value);
+    localStorage.setItem('hevcHardware', hardwareChk.checked ? '1' : '0');
+    localStorage.setItem('mpvFallback', mpvFallbackChk.checked ? '1' : '0');
     // 재설정 자동 갱신 타이머
     scheduleAutoRefresh();
     scheduleAutoEPGRefresh();
@@ -473,7 +485,7 @@ function getChannelInfoByUrl(url) {
   if (!url) return null;
   let found = null;
   try {
-    found = playlistChannels.find(c=>c.url===url) || channels.find(c=>c.url===url);
+    found = playlistChannels.find(c => c.url === url);
   } catch (e) {}
   return found || null;
 }
@@ -507,6 +519,16 @@ function toggleFav(ch) {
         group: ch.group || '',
         tvgId: ch.tvgId || '',
         logo: ch.logo || '',
+        streamType: ch.streamType,
+        description: ch.description,
+        country: ch.country,
+        number: ch.number,
+        live: ch.live,
+        featured: ch.featured,
+        alternatives: ch.alternatives,
+        fallbackTvgId: ch.fallbackTvgId,
+        epgUrl: ch.epgUrl || savedPlaylists.find(p => p.id === selectedPlaylistId)?.epgUrl,
+        externalPlayerOnly: ch.externalPlayerOnly || savedPlaylists.find(p => p.id === selectedPlaylistId)?.externalPlayerOnly,
         addedAt: Date.now(),
       });
       showToast('즐겨찾기에 추가됨', 'success');
@@ -521,7 +543,7 @@ async function showUrlModal() {
   const modal = document.createElement('div');
   modal.className = 'modal-overlay';
   const body = document.createElement('div'); body.className = 'modal-box'; body.style.width='520px';
-  const title = document.createElement('h3'); title.textContent = t('loadUrl'); body.appendChild(title);
+  const title = document.createElement('h3'); title.textContent = `${t('addPlaylist')} (M3U / JSON)`; body.appendChild(title);
 
   // show current playing status (without URL detail)
   const curDiv = document.createElement('div'); curDiv.style.marginBottom='8px'; curDiv.style.color='var(--text-muted)';
@@ -536,15 +558,32 @@ async function showUrlModal() {
   addBtn.onclick = async () => {
     const url = urlInput.value.trim(); if (!url) return alert(t('alerts.enterUrl'));
     addBtn.disabled = true; addBtn.textContent = t('toast.loading');
-    const res = await window.electronAPI.fetchUrl(url);
-    if (!res.ok) { alert(t('alerts.loadFailed') + ': ' + (res.error || t('alerts.unknownError'))); addBtn.disabled=false; addBtn.textContent = t('load'); return; }
-    const name = nameInput.value.trim() || url.split('/').pop() || 'playlist';
-    const epgUrl = epgUrlInput.value.trim();
-    const saveRes = await window.electronAPI.playlistsAdd({ name, url, epgUrl: epgUrl || undefined, content: res.content });
-    if (saveRes.ok) { await loadSavedPlaylists(); render(); modal.remove(); }
-    addBtn.disabled = false; addBtn.textContent = t('load');
+    try {
+      const res = await window.electronAPI.fetchUrl(url);
+      if (!res.ok) throw new Error(res.error);
+      const name = nameInput.value.trim() || new URL(url).pathname.split('/').filter(Boolean).pop() || 'Playlist';
+      const saveRes = await window.electronAPI.playlistsAdd({
+        name, url, sourceUrl: res.url, epgUrl: epgUrlInput.value.trim(), content: res.content
+      });
+      if (!saveRes.ok) throw new Error(saveRes.error);
+      await loadSavedPlaylists();
+      await reloadSelectedChannels();
+      render();
+      modal.remove();
+      showToast(importSummary(saveRes.stats), 'success', 6000);
+    } catch (error) {
+      showToast(`가져오기 실패: ${error.message}`, 'error', 6000);
+    } finally {
+      addBtn.disabled = false;
+      addBtn.textContent = t('load');
+    }
   };
   body.appendChild(addBtn);
+  const fileBtn = document.createElement('button');
+  fileBtn.textContent = t('openLocalFile', 'Select local file');
+  fileBtn.style.marginTop = '8px';
+  fileBtn.onclick = () => { modal.remove(); openClickHandler(); };
+  body.appendChild(fileBtn);
 
   const closeBtn = document.createElement('button'); closeBtn.textContent = t('close'); closeBtn.style.marginTop='8px'; closeBtn.onclick = () => modal.remove();
   body.appendChild(closeBtn);
@@ -661,26 +700,29 @@ function scheduleAutoBackup() {
 }
 
 // Auto-refresh scheduler – fetch playlists list periodically
+async function refreshRemotePlaylists() {
+  try {
+    const result = await window.electronAPI.playlistsList(true);
+    savedPlaylists = result.playlists;
+    if (result.changed) {
+      await reloadSelectedChannels();
+      render();
+      showToast('플레이리스트 자동 갱신 완료', 'success');
+    }
+    if (result.failed) showToast(`자동 갱신 실패 ${result.failed}개 · 캐시 사용`, 'error');
+  } catch (e) {
+    console.error('autoRefresh error', e);
+    showToast('플레이리스트 자동 갱신 실패', 'error');
+  }
+}
+
 function scheduleAutoRefresh() {
   try {
     if (window._autoRefreshTimer) { clearInterval(window._autoRefreshTimer); window._autoRefreshTimer = null; }
     const on = localStorage.getItem('autoRefreshEnabled') === '1';
     const mins = Math.max(1, Number(localStorage.getItem('autoRefreshMinutes') || '360'));
     if (on) {
-      window._autoRefreshTimer = setInterval(async () => {
-        try {
-          const r = await window.electronAPI.playlistsList();
-          // reload metadata in any case so UI stays up to date
-          await loadSavedPlaylists();
-          render();
-          if (r && r.changed) {
-            showToast('M3U 플레이리스트 자동 갱신 완료', 'success');
-          }
-        } catch (e) { 
-          console.error('autoRefresh error', e);
-          showToast('M3U 플레이리스트 자동 갱신 실패', 'error');
-        }
-      }, mins * 60 * 1000);
+      window._autoRefreshTimer = setInterval(refreshRemotePlaylists, mins * 60 * 1000);
     }
   } catch (e) { console.error('scheduleAutoRefresh failed', e); }
 }
@@ -799,7 +841,7 @@ async function showFavoritesModal() {
       Array.from(groupsMap.keys()).sort().forEach(g => { const o = document.createElement('option'); o.value = g; o.textContent = g; if ((it.meta && it.meta.group || '') === g) o.selected = true; groupSel.appendChild(o); });
       groupSel.onchange = () => { it.meta.group = groupSel.value || ''; favorites.set(it.url, it.meta); saveFavorites(); renderEntries(); };
 
-      const playBtn = document.createElement('button'); playBtn.textContent = '재생'; playBtn.onclick = () => { playChannel({ url: it.url, name: it.meta && it.meta.name, group: it.meta && it.meta.group, tvgId: it.meta && it.meta.tvgId }); };
+      const playBtn = document.createElement('button'); playBtn.textContent = '재생'; playBtn.onclick = () => { playChannel({ ...it.meta, url: it.url }); };
       const delBtn = document.createElement('button'); delBtn.textContent = '삭제'; delBtn.style.background = '#dc2626'; delBtn.onclick = () => { if (!confirm('즐겨찾기에서 삭제하시겠습니까?')) return; favorites.delete(it.url); saveFavorites(); renderEntries(); showToast('삭제됨'); render(); };
 
       row.appendChild(info); row.appendChild(groupSel); row.appendChild(playBtn); row.appendChild(delBtn);
@@ -824,7 +866,7 @@ async function showPreviewFor(idx, previewDiv) {
       if (r && r.ok) content = r.content;
     }
     if (!content) { previewDiv.textContent = ''; return; }
-    const parsed = parsePlaylist(content, p.url || '');
+    const parsed = readPlaylist(content, p.sourceUrl || p.url).channels;
     const groupSet = Array.from(new Set(parsed.map(x=>x.group||'Ungrouped')));
     previewDiv.innerHTML = `<small>${parsed.length}개 채널 / ${groupSet.length}개 그룹</small>`;
   } catch (e) { previewDiv.textContent = ''; }
@@ -838,13 +880,28 @@ function render() {
   }
 }
 
-function renderMainScreen() {
-  root.innerHTML = '';
+function getPlayerPanel() {
+  const existing = document.getElementById('video')?.parentElement;
+  if (existing) return existing;
+  const panel = document.createElement('div');
+  panel.className = 'player';
+  panel.innerHTML = `
+    <video id="video" controls></video>
+    <div id="playerStatus" role="status"></div>
+    <div id="epg"></div>
+  `;
+  return panel;
+}
 
+function mountPlayerLayout(sidebar, panel) {
+  if (panel.parentElement === root) root.replaceChild(sidebar, root.firstElementChild);
+  else root.append(sidebar, panel);
+}
+
+function renderMainScreen() {
   const leftCol = document.createElement('div');
   leftCol.className = 'left-col';
-  const rightCol = document.createElement('div');
-  rightCol.className = 'player';
+  const rightCol = getPlayerPanel();
 
   // sidebar animation and toggle for channel view
   leftCol.style.transition = 'width 220ms ease, opacity 220ms ease, transform 220ms ease';
@@ -952,22 +1009,15 @@ function renderMainScreen() {
       playBtn.style.background = 'var(--primary)';
       playBtn.onclick = async (e) => {
         e.stopPropagation();
-        const r = await window.electronAPI.playlistsGet(p.id);
-        if (r.ok) {
-          playlistChannels = parsePlaylist(r.playlist.content, r.playlist.url || '');
-          selectedPlaylistId = p.id;
-          selectedPlaylistName = p.name;
-          // HLS 모듈 미리 로드
-          const needHls = playlistChannels.some(c => c.url && c.url.endsWith('.m3u8'));
-          try {
-            const h = await ensureHlsAvailable(needHls);
-            console.log('Hls module loaded', !!h);
-          } catch (e) { console.error('ensureHlsAvailable failed', e); }
-          channelFilterText = ''; // 플레이리스트 변경 시 검색 초기화
-          currentGroup = 'All'; // 그룹도 초기화
-          sidebarView = 'channels';
-          render();
-        }
+        const result = await window.electronAPI.playlistsChannels(p.id);
+        if (!result.ok) { showToast(result.error, 'error'); return; }
+        playlistChannels = result.channels;
+        selectedPlaylistId = p.id;
+        selectedPlaylistName = p.name;
+        channelFilterText = '';
+        currentGroup = 'All';
+        sidebarView = 'channels';
+        render();
       };
       const refreshBtn = document.createElement('button');
       refreshBtn.textContent = '🔄';
@@ -985,25 +1035,14 @@ function renderMainScreen() {
         refreshBtn.disabled = true;
         showToast('플레이리스트 갱신 중...', 'info');
         try {
-          // grab the current full playlist so we can compare
-          const cur = await window.electronAPI.playlistsGet(p.id).catch(()=>null);
-          const oldContent = cur && cur.ok && cur.playlist ? cur.playlist.content : '';
-          const res = await window.electronAPI.fetchUrl(p.url);
-          if (res.ok && res.content) {
-            const upd = await window.electronAPI.playlistsAdd({ id: p.id, name: p.name, url: p.url, content: res.content, externalPlayerOnly: p.externalPlayerOnly });
-            if (upd && upd.ok) {
-              await loadSavedPlaylists();
-              showToast('플레이리스트 갱신 성공', 'success');
-              render();
-            } else {
-              showToast('갱신 실패: ' + (upd && upd.error || 'unknown'), 'error');
-            }
-          } else {
-            showToast('갱신 실패: ' + (res && res.error ? res.error : 'unknown'), 'error');
-          }
+          const result = await window.electronAPI.playlistsRefresh(p.id);
+          if (!result.ok) throw new Error(result.error);
+          await reloadSelectedChannels();
+          showToast(importSummary(result.stats), 'success', 6000);
+          render();
         } catch (err) {
           console.error('manual refresh error', err);
-          showToast('갱신 중 오류', 'error');
+          showToast(`갱신 실패 · 캐시 사용 (${err.message})`, 'error', 6000);
         } finally {
           refreshBtn.disabled = !(p.url && /^https?:\/\//.test(p.url));
           refreshBtn.textContent = origText;
@@ -1208,7 +1247,7 @@ function renderMainScreen() {
 
     item.onclick = () => {
       // Find channel and play
-      const ch = channels.find(c => c.url === url) || { url, name: info.name, group: info.group };
+      const ch = { ...info, url };
       playChannel(ch);
     };
 
@@ -1236,15 +1275,7 @@ function renderMainScreen() {
 
   // Schedule auto-backup is now handled globally (settings modal controls)
 
-  // Player area
-  rightCol.innerHTML = `
-    <video id="video" controls></video>
-    <div id="playerStatus"></div>
-    <div id="epg"></div>
-  `;
-
-  root.appendChild(leftCol);
-  root.appendChild(rightCol);
+  mountPlayerLayout(leftCol, rightCol);
   // ensure fixed toggle exists and is updated
   try { ensureFixedSidebarToggle(); } catch (e) {}
 
@@ -1280,12 +1311,9 @@ function renderChannelScreen() {
     }
   } catch (e) { _prevSearchSelectionStart = _prevSearchSelectionEnd = null; _prevSearchHadFocus = false; }
 
-  root.innerHTML = '';
-
   const leftCol = document.createElement('div');
   leftCol.className = 'left-col';
-  const rightCol = document.createElement('div');
-  rightCol.className = 'player';
+  const rightCol = getPlayerPanel();
 
   // ensure grid columns reflect sidebar state to avoid clipping
   root.style.gridTemplateColumns = sidebarHidden ? `0px 1fr` : `${SIDEBAR_VISIBLE_WIDTH} 1fr`;
@@ -1406,17 +1434,67 @@ function renderChannelScreen() {
 
   leftCol.appendChild(channelSection);
 
-  // Player area
-  rightCol.innerHTML = `
-    <video id="video" controls></video>
-    <div id="playerStatus"></div>
-    <div id="epg"></div>
-  `;
-
-  root.appendChild(leftCol);
-  root.appendChild(rightCol);
+  mountPlayerLayout(leftCol, rightCol);
   // ensure fixed toggle exists and is updated
   try { ensureFixedSidebarToggle(); } catch (e) {}
+}
+
+async function reloadSelectedChannels() {
+  const id = selectedPlaylistId;
+  if (!id) return;
+  const result = await window.electronAPI.playlistsChannels(id);
+  if (result.ok && selectedPlaylistId === id) {
+    playlistChannels = result.channels;
+  }
+}
+
+function highlightChannelTitle(title, text) {
+  const tokens = channelFilterText.split(/\s+/).filter(Boolean);
+  if (!tokens.length) { title.textContent = text; return; }
+  const escaped = tokens.map(token => token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const parts = String(text).split(new RegExp(`(${escaped.join('|')})`, 'ig'));
+  parts.forEach((part, index) => {
+    if (index % 2) {
+      const mark = document.createElement('mark');
+      mark.textContent = part;
+      title.appendChild(mark);
+    } else title.append(part);
+  });
+}
+
+function appendChannelDetails(container, channel) {
+  if (channel.description) {
+    const details = document.createElement('details');
+    details.onclick = event => event.stopPropagation();
+    const summary = document.createElement('summary');
+    summary.textContent = '방송국 설명';
+    const description = document.createElement('div');
+    description.style.whiteSpace = 'pre-wrap';
+    description.textContent = channel.description;
+    details.append(summary, description);
+    container.appendChild(details);
+  }
+}
+
+function playAlternative(channel, alternative) {
+  playChannel({ ...channel, url: alternative.url, streamType: alternative.streamType,
+    epgUrl: alternative.epgUrl, externalPlayerOnly: alternative.externalPlayerOnly,
+    fallbackTvgId: alternative.tvgId });
+}
+
+function appendStreamSelector(container, channel) {
+  if (!(channel.alternatives?.length >= 2)) return;
+  const select = document.createElement('select');
+  select.setAttribute('aria-label', '대체 스트림');
+  select.style.maxWidth = '100%';
+  select.onclick = event => event.stopPropagation();
+  select.add(new Option('대체 스트림 선택', ''));
+  channel.alternatives.forEach((stream, index) =>
+    select.add(new Option([stream.quality, stream.name].filter(Boolean).join(' · '), String(index))));
+  select.onchange = () => {
+    if (select.value !== '') playAlternative(channel, channel.alternatives[Number(select.value)]);
+  };
+  container.appendChild(select);
 }
 
 function renderChannelList(channelSection, groupSel, favOnlyChk) {
@@ -1433,10 +1511,10 @@ function renderChannelList(channelSection, groupSel, favOnlyChk) {
   // Filter channels
   const tokens = (channelFilterText || '').split(/\s+/).filter(Boolean);
   const filtered = playlistChannels.filter(c => {
-    if (currentGroup !== 'All' && (c.group || 'Ungrouped') !== currentGroup) return false;
+    if (currentGroup !== 'All' && (c.group || t('ungrouped', 'Ungrouped')) !== currentGroup) return false;
     if (channelFavoritesOnly && !favorites.has(c.url)) return false;
     if (!tokens.length) return true;
-    const hay = [ (c.name||''), (c.group||''), (c.tvgId||''), (c.url||'') ].map(x => String(x).toLowerCase());
+    const hay = [ (c.name||''), (c.group||''), c.tvgId, c.url, c.number, c.country, c.description, ...(c.aliases || []), ...(c.alternatives || []).map(stream => stream.name) ].map(x => String(x ?? '').toLowerCase());
     return tokens.every(tok => hay.some(h => h.includes(tok)));
   });
 
@@ -1451,41 +1529,38 @@ function renderChannelList(channelSection, groupSel, favOnlyChk) {
 
     filtered.forEach((ch) => {
       const el = document.createElement('div');
-      el.className = 'channel' + (ch.url === currentPlayingUrl ? ' active' : '');
+      el.className = 'channel' + (ch.url && ch.url === currentPlayingUrl ? ' active' : '');
       el.dataset.url = ch.url || '';
 
       const logo = document.createElement('img');
-      logo.src = ch.logo || '';
+      if (ch.logo) logo.src = ch.logo;
       logo.alt = '';
       el.appendChild(logo);
 
       const infoWrap = document.createElement('div');
       const title = document.createElement('div');
       title.className = 'title';
-      function highlightMatch(text) {
-        if (!channelFilterText) return text;
-        try {
-          const toks = (channelFilterText||'').split(/\s+/).filter(Boolean).map(t=>t.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'));
-          if (!toks.length) return text;
-          const re = new RegExp('(' + toks.join('|') + ')', 'ig');
-          return String(text).replace(re, '<mark>$1</mark>');
-        } catch (e) { return text; }
-      }
-      title.innerHTML = highlightMatch(ch.name || '');
+      highlightChannelTitle(title, ch.name || '');
       const meta = document.createElement('div');
       meta.className = 'meta';
-      meta.textContent = (ch.group || t('ungrouped', 'Ungrouped')) + (ch.tvgId ? ' • ' + ch.tvgId : '');
+      meta.textContent = [!ch.url ? '재생 불가' : '', ch.number, ch.group || t('ungrouped', 'Ungrouped'),
+        ch.country, ch.tvgId, ch.live === true ? '라이브' : ch.live === false ? '라이브 아님' : '',
+        ch.featured ? '추천' : ''].filter(Boolean).join(' · ');
+      meta.title = meta.textContent;
       infoWrap.appendChild(title); infoWrap.appendChild(meta);
+      appendChannelDetails(infoWrap, ch);
+      appendStreamSelector(infoWrap, ch);
       el.appendChild(infoWrap);
 
       const favBtn = document.createElement('button');
       favBtn.textContent = favorites.has(ch.url) ? '★' : '☆';
+      favBtn.disabled = !ch.url;
       favBtn.style.padding = '4px 6px';
       favBtn.style.fontSize = '12px';
       favBtn.onclick = (e) => { e.stopPropagation(); toggleFav(ch); render(); };
       el.appendChild(favBtn);
 
-      el.onclick = () => playChannel(ch);
+      if (ch.url) el.onclick = () => ch.alternatives?.[0] ? playAlternative(ch, ch.alternatives[0]) : playChannel(ch);
       channelSection.appendChild(el);
     });
   }
@@ -1560,11 +1635,11 @@ function renderFavoritesScreen(channelSection, groupSel) {
 
     filtered.forEach((ch) => {
       const el = document.createElement('div');
-      el.className = 'channel' + (ch.url === currentPlayingUrl ? ' active' : '');
+      el.className = 'channel' + (ch.url && ch.url === currentPlayingUrl ? ' active' : '');
       el.dataset.url = ch.url || '';
 
       const logo = document.createElement('img');
-      logo.src = ch.logo || '';
+      if (ch.logo) logo.src = ch.logo;
       logo.alt = '';
       el.appendChild(logo);
 
@@ -1572,22 +1647,14 @@ function renderFavoritesScreen(channelSection, groupSel) {
       const title = document.createElement('div');
       title.className = 'title';
       
-      function highlightMatch(text) {
-        if (!channelFilterText) return text;
-        try {
-          const toks = (channelFilterText||'').split(/\s+/).filter(Boolean).map(t=>t.replace(/[.*+?^${}()|[\]\\]/g,'\\$&'));
-          if (!toks.length) return text;
-          const re = new RegExp('(' + toks.join('|') + ')', 'ig');
-          return String(text).replace(re, '<mark>$1</mark>');
-        } catch (e) { return text; }
-      }
-      
-      title.innerHTML = highlightMatch(ch.name || ch.url);
+      highlightChannelTitle(title, ch.name || ch.url);
       const meta = document.createElement('div');
       meta.className = 'meta';
       meta.textContent = (ch.group || '즐겨찾기') + (ch.tvgId ? ' • ' + ch.tvgId : '');
-      infoWrap.appendChild(title); 
+      infoWrap.appendChild(title);
       infoWrap.appendChild(meta);
+      appendChannelDetails(infoWrap, ch);
+      appendStreamSelector(infoWrap, ch);
       el.appendChild(infoWrap);
 
       // 즐겨찾기 버튼 (항상 별표로 표시)
@@ -1604,7 +1671,7 @@ function renderFavoritesScreen(channelSection, groupSel) {
       };
       el.appendChild(favBtn);
 
-      el.onclick = () => playChannel({ url: ch.url, name: ch.name, group: ch.group, logo: ch.logo, tvgId: ch.tvgId });
+      el.onclick = () => playChannel(ch);
       channelSection.appendChild(el);
     });
   } else {
@@ -1621,310 +1688,240 @@ function renderFavoritesScreen(channelSection, groupSel) {
  * Play channel using MPV player (NEW)
  * Supports RTMP, MPEG-TS, HLS, DASH, and more
  */
-async function playChannelWithFFmpeg(ch) {
-  const statusDiv = document.getElementById('playerStatus');
-  const epgDiv = document.getElementById('epg');
-  epgDiv.innerHTML = '';
-  statusDiv.innerHTML = '';
-  
-  const url = ch.url;
-  if (!url) return;
+const hevcCodec = /(?:hvc1|hev1)\.[\w.]+/i;
+const codecErrors = new Set(['bufferAddCodecError', 'bufferIncompatibleCodecsError', 'manifestIncompatibleCodecsError']);
 
-  try {
-    statusDiv.textContent = '스트림 변환 중...';
-    statusDiv.style.color = '#f59e0b';
-    
-    console.log(`[FFmpeg] Starting conversion: ${url}`);
-    
-    // FFmpeg 스트림 변환 시작 (RTMP/MPEG-TS → HLS)
-    const res = await window.electronAPI.startFFmpegStream(url);
-    
-    if (!res.ok) {
-      throw new Error(res.error || 'FFmpeg 변환 실패');
+function hvc1Supported(codec) {
+  return !!codec && window.MediaSource?.isTypeSupported(`video/mp4; codecs="${codec.replace(/^hev1/i, 'hvc1')}"`);
+}
+
+function playbackStatus(text, error = false) {
+  const status = document.getElementById('playerStatus');
+  status.textContent = text;
+  status.style.color = error ? '#dc2626' : '#10b981';
+}
+
+function clearVideo(session) {
+  session.clear?.();
+  session.clear = null;
+}
+
+function isActive(session) {
+  return activePlayback === session;
+}
+
+function startInternal(session, url, format, label, onFailure) {
+  if (!isActive(session)) return;
+  clearVideo(session);
+  const video = document.getElementById('video');
+  let hls;
+  let codec = '';
+  let failed = false;
+  const fail = (reason, detail) => {
+    if (failed || !isActive(session)) return;
+    failed = true;
+    clearVideo(session);
+    onFailure(reason, detail, codec);
+  };
+  const playing = () => {
+    clearTimeout(startupTimer);
+    if (isActive(session) && !failed) playbackStatus(label);
+  };
+  const mediaError = () => {
+    // hls.js supplies the source-buffer error and codec MIME type itself.
+    if (hls && video.error?.code !== 2) return;
+    const code = video.error?.code;
+    fail(code === 2 ? 'network' : code === 3 || code === 4 ? 'codec' : 'media', 'MediaError');
+  };
+  const requestPlay = () => video.play().catch(error => {
+    if (isActive(session) && !failed && error.name === 'NotAllowedError') {
+      clearTimeout(startupTimer);
+      playbackStatus(`${label} · ${t('pressPlay', 'Press Play')}`);
     }
-    
-    const hlsUrl = res.hlsUrl;
-    console.log(`[FFmpeg] Conversion successful. HLS URL: ${hlsUrl}`);
-    
-    // HLS.js로 재생
-    statusDiv.textContent = 'HLS 로딩 중...';
-    statusDiv.style.color = '#f59e0b';
-    
-    // 기존 HLS 플레이어 정리
-    if (currentHls) {
-      currentHls.destroy();
-      currentHls = null;
-    }
-    if (currentVideo) {
-      currentVideo.pause();
-      currentVideo.src = '';
-    }
-    
-    // HLS.js 초기화
-    const hlsConfig = {};
-    const bufferMode = localStorage.getItem('bufferMode') || 'auto';
-    const maxBufferLength = localStorage.getItem('maxBufferLength') || '30';
-    
-    if (bufferMode === 'manual') {
-      hlsConfig.maxBufferLength = parseInt(maxBufferLength) || 30;
-    }
-    
-    currentHls = new window.Hls(hlsConfig);
-    currentVideo = document.getElementById('video');
-    
-    // HLS 이벤트
-    currentHls.on(window.Hls.Events.MANIFEST_LOADING, () => {
-      console.log('[HLS] Manifest loading...');
+  });
+
+  const startupTimer = setTimeout(() => fail('network', 'Playback timeout'), 22000);
+  session.clear = () => {
+    clearTimeout(startupTimer);
+    video.removeEventListener('playing', playing);
+    video.removeEventListener('error', mediaError);
+    hls?.destroy();
+    video.pause();
+    video.removeAttribute('src');
+    video.load();
+  };
+  video.addEventListener('playing', playing);
+  video.addEventListener('error', mediaError);
+  video.crossOrigin = 'anonymous';
+  playbackStatus(`${label} · ${t('toast.loading', 'Loading…')}`);
+
+  if (format === 'hls' && window.Hls?.isSupported()) {
+    const buffer = localStorage.getItem('bufferMode') === 'manual'
+      ? Number(localStorage.getItem('maxBufferLength')) : 0;
+    hls = new window.Hls(buffer > 0 ? { maxBufferLength: buffer } : {});
+    hls.on(window.Hls.Events.MANIFEST_PARSED, (event, data) => {
+      const codecs = data.levels.map(level => level.videoCodec).filter(Boolean);
+      if (codecs.length && codecs.every(value => hevcCodec.test(value))) codec = codecs[0];
+      requestPlay();
     });
-    
-    currentHls.on(window.Hls.Events.MANIFEST_PARSED, () => {
-      console.log('[HLS] Manifest parsed successfully');
-      statusDiv.textContent = '재생 중...';
-      statusDiv.style.color = '#10b981';
-      currentPlayingUrl = url;
-      isRetrying = false;
-      try { updateActiveChannelHighlight(); } catch (e) {}
-      currentVideo.play().catch(err => {
-        console.error('[HLS] Play error:', err);
-        showToast('재생 실패', 'error');
-      });
-    });
-    
-    currentHls.on(window.Hls.Events.ERROR, (ev, data) => {
-      const { type, details, fatal } = data || {};
-      if (!fatal) return;
-      
-      console.error(`[HLS] Fatal error - ${details}`);
-      statusDiv.textContent = `HLS 오류: ${details}. 재시도 중...`;
-      statusDiv.style.color = '#dc2626';
-      
-      currentHls?.destroy();
-      currentHls = null;
-      
-      // 재시도
-      if (!isRetrying) {
-        isRetrying = true;
-        currentRetryTimer = setTimeout(() => {
-          playChannelWithFFmpeg(ch);
-        }, HLS_BASE_DELAY_MS);
+    hls.on(window.Hls.Events.ERROR, (event, data) => {
+      const reported = `${data.mimeType || ''} ${data.reason || ''} ${data.error?.message || ''}`.match(hevcCodec)?.[0];
+      codec = reported || codec;
+      if (data.fatal) {
+        const reason = codecErrors.has(data.details) ? 'codec'
+          : data.type === window.Hls.ErrorTypes.NETWORK_ERROR ? 'network' : 'media';
+        fail(reason, data.details);
       }
     });
-    
-    currentHls.attachMedia(currentVideo);
-    currentHls.loadSource(hlsUrl);
-    
-    try { updateCurrentChannelDisplay(); } catch (e) {}
-
-    // EPG 표시
-    const epgUrl = selectedPlaylistId ? savedPlaylists.find(p => p.id === selectedPlaylistId)?.epgUrl : localStorage.getItem('epgUrl');
-    if (epgUrl && ch.tvgId && localStorage.getItem('epgEnabled') === '1') {
-      try {
-        const res = await window.electronAPI.fetchUrl(epgUrl);
-        if (res.ok) {
-          const programs = parseEPG(res.content);
-          const now = new Date();
-          const nowPrograms = programs.filter(p => (p.channelId === ch.tvgId || p.channel === ch.tvgId) && p.start && p.end && now >= p.start && now < p.end);
-          if (nowPrograms.length) {
-            epgDiv.innerHTML = `<strong>현재:</strong> ${nowPrograms.slice(0,2).map(p=>`${p.title}`).join(' / ')}`;
-          }
-        }
-      } catch (e) {
-        console.log('[EPG] Fetch error:', e.message);
-      }
-    }
-
-  } catch (e) {
-    console.error('[FFmpeg] Error:', e.message);
-    statusDiv.textContent = `오류: ${e.message}`;
-    statusDiv.style.color = '#dc2626';
-    
-    // 기본 플레이어로 폴백
-    try {
-      playChannel(ch);
-    } catch (e2) {
-      console.error('Fallback failed:', e2.message);
-    }
-    
-    throw e;
+    hls.attachMedia(video);
+    hls.loadSource(url);
+  } else {
+    video.src = url;
+    requestPlay();
   }
 }
 
-async function playChannel(ch) {
-  let useExternal = localStorage.getItem('useExternalPlayer') === '1';
-  useMpvPlayer = localStorage.getItem('useMpvPlayer') === '1';
+async function playMpv(session) {
+  if (!isActive(session)) return;
+  clearVideo(session);
+  const result = await window.electronAPI.spawnMpv(session.channel.url, session.token);
+  if (!isActive(session)) return;
+  if (!result.ok) throw new Error(result.error);
+  playbackStatus('External mpv');
+}
 
-  // 플레이리스트 옵션 확인
-  if (selectedPlaylistId) {
-    const playlist = savedPlaylists.find(p => p.id === selectedPlaylistId);
-    console.log('재생 시 플레이리스트 확인:', { selectedPlaylistId, playlist, externalPlayerOnly: playlist?.externalPlayerOnly });
-    if (playlist && playlist.externalPlayerOnly) {
-      console.log('외부 플레이어만 사용으로 설정됨');
-      useExternal = true;
-    }
-  }
-  console.log('playChannel useExternal:', useExternal, 'useMpv:', useMpvPlayer);
-  
-  if (useExternal) {
-    const playerType = localStorage.getItem('externalPlayerType') || 'vlc';
-    const playerPath = localStorage.getItem('externalPlayerPath') || '';
-    // 이전 플레이어 죽이기
-    await window.electronAPI.killCurrentPlayer();
+async function playLegacyExternal(session) {
+  const type = localStorage.getItem('externalPlayerType') === 'iina' ? 'iina' : 'vlc';
+  const spawn = type === 'vlc' ? window.electronAPI.spawnVlc : window.electronAPI.spawnIina;
+  const result = await spawn(session.channel.url, localStorage.getItem('externalPlayerPath') || '', session.token);
+  if (!isActive(session)) return true;
+  if (result.ok) { playbackStatus(type.toUpperCase()); return true; }
+  showToast(result.error, 'error');
+  return false;
+}
+
+function stopConversion(session) {
+  return window.electronAPI.stopFFmpegStream(session.token);
+}
+
+async function startConverted(session, mode, onFailure) {
+  if (!isActive(session)) return;
+  const label = mode === 'hardware' ? 'Hardware Transcoding'
+    : mode === 'remux' ? 'Direct · hvc1' : 'FFmpeg';
+  playbackStatus(`${label} · ${t('toast.loading', 'Loading…')}`);
+  const result = await window.electronAPI.startFFmpegStream(session.token, session.channel.url, mode);
+  if (!isActive(session)) return;
+  if (!result.ok) throw new Error(result.error);
+  startInternal(session, result.hlsUrl, 'hls', label, onFailure);
+}
+
+async function recoverCodec(session, detail, codec) {
+  if (!isActive(session)) return;
+  const prefs = session.preferences;
+  const externalAllowed = prefs.mode === 'auto' && prefs.mpvFallback;
+  let error = detail;
+  if (!session.remuxTried && hvc1Supported(codec)) {
+    session.remuxTried = true;
     try {
-      let res;
-      if (playerType === 'vlc') {
-        res = await window.electronAPI.spawnVlc(ch.url, playerPath);
-        showToast('VLC로 재생 중...', 'info');
-      } else if (playerType === 'iina') {
-        res = await window.electronAPI.spawnIina(ch.url, playerPath);
-        showToast('IINA로 재생 중...', 'info');
-      } else {
-        showToast('지원하지 않는 플레이어', 'error');
-        return;
-      }
-      if (res.ok && res.pid) {
-        window.electronAPI.setCurrentPlayerPid(res.pid);
-      }
-      // 플레이어가 열리면 내부 플레이어 정지
-      const video = document.getElementById('video');
-      if (video) {
-        video.pause();
-        video.src = '';
-      }
+      await startConverted(session, 'remux', async (reason, failure) => {
+        await stopConversion(session);
+        if (!isActive(session)) return;
+        if (reason === 'network') playbackStatus(`${t('playbackNetworkError', 'Network error')} (${failure})`, true);
+        else recoverCodec(session, failure, codec);
+      });
       return;
-    } catch (e) {
-      showToast(`${playerType.toUpperCase()} 열기 실패: ` + e.message, 'error');
-      // 실패 시 내부 플레이어로 폴백
-    }
+    } catch (failure) { error = failure.message; }
   }
-  
-  // FFmpeg Player check (스트림 형식 변환: RTMP/MPEG-TS → HLS)
-  if (useMpvPlayer) {
+  if (prefs.hardware && !session.hardwareTried && isActive(session)) {
+    session.hardwareTried = true;
     try {
-      await playChannelWithFFmpeg(ch);
+      await startConverted(session, 'hardware', async (reason, failure) => {
+        await stopConversion(session);
+        recoverCodec(session, failure, codec);
+      });
       return;
-    } catch (e) {
-      console.error('[FFmpeg] Failed:', e.message);
-      showToast(`스트림 변환 오류: ${e.message}. HLS 플레이어로 전환합니다.`, 'error');
-      useMpvPlayer = false;
-      // Fall through to HLS player
-    }
+    } catch (failure) { error = failure.message; }
   }
-  
-  // If a retry is in progress:
-  // - selecting the same channel should cancel pending retry and immediately retry
-  // - selecting a different channel cancels previous retry and proceeds normally
-  if (isRetrying) {
-    if (currentPlayingUrl === (ch && ch.url)) {
-      // cancel scheduled retry and any existing HLS instance to try immediately
-      if (currentRetryTimer) { clearTimeout(currentRetryTimer); currentRetryTimer = null; }
-      if (currentHls) { try { currentHls.destroy(); } catch (e) {} currentHls = null; }
-      isRetrying = false;
-      showToast('같은 채널 선택: 즉시 재시도합니다', 'info');
-      // fall through to attempt playing below
-    } else {
-      // cancelling previous retry so new selection can play
-      if (currentRetryTimer) { clearTimeout(currentRetryTimer); currentRetryTimer = null; }
-      isRetrying = false;
-      if (currentHls) { try { currentHls.destroy(); } catch (e) {} currentHls = null; }
-      if (currentVideo && currentVideo !== video) { try { currentVideo.pause(); } catch (e) {} }
-      currentVideo = null;
-    }
+  if (externalAllowed && !session.mpvTried && isActive(session)) {
+    session.mpvTried = true;
+    try { await playMpv(session); return; } catch (failure) { error = failure.message; }
   }
+  if (isActive(session)) playbackStatus(`${t('codecPlaybackFailed', 'Codec playback failed')} · ${error}`, true);
+}
 
-  const video = document.getElementById('video');
-  video.crossOrigin = 'anonymous';
-  const epgDiv = document.getElementById('epg');
-  const statusDiv = document.getElementById('playerStatus');
-  epgDiv.innerHTML = '';
-  statusDiv.innerHTML = '';
-  const url = ch.url;
-  if (!url) return;
-
-  // 이전 재시도 취소
-  if (currentRetryTimer) {
-    clearTimeout(currentRetryTimer);
-    currentRetryTimer = null;
-  }
-
-  // 동일 채널 선택 시 무시
-  if (currentPlayingUrl === (ch && ch.url) && isRetrying) {
-    return;
-  }
-
-  currentPlayingUrl = url;
-  isRetrying = false;
-  try { updateCurrentChannelDisplay(); } catch (e) {}
-  try { updateActiveChannelHighlight(); } catch (e) {}
-
-  if (currentHls) { try { currentHls.destroy(); } catch (e) {} currentHls = null; }
-  if (currentVideo && currentVideo !== video) { try { currentVideo.pause(); } catch (e) {} }
-  currentVideo = video;
-
-  let attempt = 0;
-
-  const setStatus = (msg, isError=false) => {
-    statusDiv.textContent = msg;
-    statusDiv.style.color = isError ? '#dc2626' : '#10b981';
-  };
-
-  const tryPlay = async () => {
-    attempt++;
-    setStatus(`재생 시도 중... (${attempt}회)`);
-    console.log('tryPlay', { url, attempt, hasHls: !!window.Hls, videoTag: !!video });
-    // HLS Player 시도
-    if (window.Hls && (window.Hls.isSupported || window.Hls.prototype) && url.endsWith('.m3u8')) {
-      try {
-        const bufferMode = localStorage.getItem('bufferMode') || 'auto';
-        const maxBufferLength = bufferMode === 'manual' ? parseInt(localStorage.getItem('maxBufferLength') || '30') : undefined;
-        const hlsConfig = {};
-        if (maxBufferLength) {
-          hlsConfig.maxBufferLength = maxBufferLength;
-        }
-        const hls = new window.Hls(hlsConfig);
-        currentHls = hls;
-        hls.on(window.Hls.Events.MANIFEST_LOADING, () => console.log('HLS: manifest loading'));
-        hls.on(window.Hls.Events.MANIFEST_PARSED, () => { console.log('HLS: manifest parsed'); setStatus('재생 중...', false); isRetrying = false; video.play().catch(err=>{ console.error('play failed', err); showToast('재생 실패','error'); }); });
-        hls.on(window.Hls.Events.LEVEL_LOADED, (ev,data) => console.log('HLS: level loaded'));
-        hls.on(window.Hls.Events.FRAG_LOADED, (ev,data) => console.log('HLS: frag loaded'));
-        hls.on(window.Hls.Events.ERROR, (ev, data) => {
-          const { type, details, fatal } = data || {};
-          console.error('HLS ERROR', { type, details, fatal, url });
-          if (!fatal) return;
-          try { hls.destroy(); } catch (e) {}
-          currentHls = null;
-          isRetrying = true;
-          const delay = HLS_BASE_DELAY_MS * attempt;
-          setStatus(`오류(${details}). ${Math.round(delay/1000)}초 후 재시도…`, true);
-          currentRetryTimer = setTimeout(() => { currentRetryTimer = null; tryPlay(); }, delay);
-        });
-        hls.attachMedia(video);
-        hls.loadSource(url);
-        video.addEventListener('error', (ev) => { const err = video.error; console.error('VideoElement error', err, url); showToast('플레이어 오류','error'); });
-      } catch (e) {
-        console.error('Hls error', e);
-        try { video.src = url; await video.play(); setStatus('재생 중...', false); isRetrying = false; } catch (err) { setStatus('재생 실패', true); }
+function playDirect(session) {
+  if (!isActive(session)) return;
+  const channel = session.channel;
+  const hls = isHls(channel);
+  session.directAttempts++;
+  startInternal(session, channel.url, hls ? 'hls' : channel.streamType, 'Direct', (reason, detail, codec) => {
+    if (reason === 'network') {
+      playbackStatus(`${t('playbackNetworkError', 'Network error')} (${detail})`, true);
+      if (session.directAttempts < HLS_MAX_RETRIES) {
+        session.retry = setTimeout(() => {
+          if (isActive(session)) playDirect(session);
+        }, HLS_BASE_DELAY_MS * session.directAttempts);
       }
-    } else if (video.canPlayType('application/vnd.apple.mpegurl') && url.endsWith('.m3u8')) {
-      video.src = url;
-      try { await video.play(); setStatus('재생 중...', false); isRetrying = false; } catch (e) { setStatus('재생 실패', true); }
+    } else if (reason === 'codec' && (hls || channel.streamType === 'mp4')) {
+      recoverCodec(session, detail, codec);
     } else {
-      video.src = url;
-      try { await video.play(); setStatus('재생 중...', false); isRetrying = false; } catch (e) { setStatus('재생 실패', true); }
+      playbackStatus(`${t('codecPlaybackFailed', 'Playback failed')} · ${detail}`, true);
     }
-  };
+  });
+}
 
-  tryPlay();
+async function updatePlaybackEpg(session) {
+  const channel = session.channel;
+  const epgUrl = channel.epgUrl || (selectedPlaylistId
+    ? savedPlaylists.find(p => p.id === selectedPlaylistId)?.epgUrl : localStorage.getItem('epgUrl'));
+  const ids = [channel.tvgId, channel.fallbackTvgId].filter(Boolean);
+  if (!epgUrl || !ids.length || localStorage.getItem('epgEnabled') !== '1') return;
+  const result = await window.electronAPI.fetchUrl(epgUrl);
+  if (!isActive(session) || !result.ok) return;
+  const now = new Date();
+  const programs = parseEPG(result.content).filter(p =>
+    (ids.includes(p.channelId) || ids.includes(p.channel)) && p.start && p.end && now >= p.start && now < p.end);
+  if (programs.length) document.getElementById('epg').textContent =
+    `현재: ${programs.slice(0, 2).map(p => p.title).join(' / ')}`;
+}
 
-  const epgUrl = selectedPlaylistId ? savedPlaylists.find(p => p.id === selectedPlaylistId)?.epgUrl : localStorage.getItem('epgUrl');
-  if (epgUrl && ch.tvgId && localStorage.getItem('epgEnabled') === '1') {
-    const res = await window.electronAPI.fetchUrl(epgUrl);
-    if (res.ok) {
-      const programs = parseEPG(res.content);
-      const now = new Date();
-      const nowPrograms = programs.filter(p => (p.channelId === ch.tvgId || p.channel === ch.tvgId) && p.start && p.end && now >= p.start && now < p.end);
-      if (nowPrograms.length) { epgDiv.innerHTML = `<strong>현재:</strong> ${nowPrograms.slice(0,2).map(p=>`${p.title}`).join(' / ')}`; }
-    }
+async function playChannel(channel) {
+  if (!streamUrl(channel?.url)) return;
+  const previous = activePlayback;
+  const session = { token: crypto.randomUUID(), channel, preferences: playbackPreferences(), directAttempts: 0 };
+  activePlayback = session;
+  clearTimeout(previous?.retry);
+  if (previous) clearVideo(previous);
+  currentPlayingUrl = channel.url;
+  updateActiveChannelHighlight();
+  document.getElementById('epg').textContent = '';
+  await window.electronAPI.beginPlayback(session.token);
+  if (!isActive(session)) return;
+  updatePlaybackEpg(session).catch(() => {});
+
+  const legacyExternal = channel.externalPlayerOnly || localStorage.getItem('useExternalPlayer') === '1' ||
+    savedPlaylists.find(p => p.id === selectedPlaylistId)?.externalPlayerOnly;
+  if (legacyExternal && await playLegacyExternal(session)) return;
+  if (!isActive(session)) return;
+  if (session.preferences.mode === 'mpv') {
+    session.mpvTried = true;
+    try { await playMpv(session); return; }
+    catch (error) { if (isActive(session)) showToast(error.message, 'error'); }
   }
+  if (!isActive(session)) return;
+  const legacyRemux = ['ts', 'mpegts', 'mpeg-ts', 'rtmp', 'dash'].includes(channel.streamType) ||
+    (!channel.streamType && localStorage.getItem('useMpvPlayer') === '1' &&
+      (/^rtmps?:/i.test(channel.url) || /\.ts(?:$|[?#])/i.test(channel.url)));
+  if (legacyRemux) {
+    try {
+      await startConverted(session, 'legacy', async (reason, detail) => {
+        await stopConversion(session);
+        if (isActive(session)) playbackStatus(detail, true);
+      });
+      return;
+    } catch (error) { if (isActive(session)) showToast(error.message, 'error'); }
+  }
+  playDirect(session);
 }
 
 function formatDate(d) { try { return d.toLocaleString(); } catch (e) { return '' } }
@@ -1996,4 +1993,11 @@ function _processToastQueue() {
   setTimeout(() => { t.style.opacity = '0'; setTimeout(()=> { t.remove(); window._toastQueue.shift(); _processToastQueue(); }, 250); }, timeout);
 }
 
-(async () => { await loadSavedPlaylists(); render(); try { scheduleAutoBackup(); scheduleAutoRefresh(); scheduleAutoEPGRefresh(); } catch (e) {} })();
+(async () => {
+  await loadSavedPlaylists();
+  render();
+  scheduleAutoBackup();
+  scheduleAutoRefresh();
+  scheduleAutoEPGRefresh();
+  refreshRemotePlaylists();
+})();

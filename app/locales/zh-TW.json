@@ -12,7 +12,7 @@
   "favoritesOnly": "僅收藏",
   "clearCache": "清除快取",
   "autoBackup": "自動備份",
-  "autoRefreshM3U": "自動重新整理M3U",
+  "autoRefreshPlaylists": "自動重新整理播放清單",
   "autoRefreshEPG": "自動重新整理EPG",
   "enableEPG": "啟用EPG功能",
   "networkBuffer": "網路緩衝",

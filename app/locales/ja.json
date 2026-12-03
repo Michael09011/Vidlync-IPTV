@@ -12,7 +12,7 @@
   "favoritesOnly": "お気に入りのみ",
   "clearCache": "キャッシュをクリア",
   "autoBackup": "自動バックアップ",
-  "autoRefreshM3U": "M3U自動更新",
+  "autoRefreshPlaylists": "プレイリストの自動更新",
   "autoRefreshEPG": "EPG自動更新",
   "enableEPG": "EPG機能を有効化",
   "networkBuffer": "ネットワークバッファ",

@@ -12,7 +12,7 @@
   "favoritesOnly": "Uniquement favoris",
   "clearCache": "Vider le cache",
   "autoBackup": "Sauvegarde automatique",
-  "autoRefreshM3U": "Actualisation automatique M3U",
+  "autoRefreshPlaylists": "Actualisation automatique des playlists",
   "autoRefreshEPG": "Actualisation automatique EPG",
   "enableEPG": "Activer la fonctionnalité EPG",
   "networkBuffer": "Tampon réseau",

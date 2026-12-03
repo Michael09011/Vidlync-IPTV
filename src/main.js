@@ -1,8 +1,12 @@
+const { randomUUID } = require('node:crypto');
+const { fetchText } = require('./playlist-fetch');
 const { app, BrowserWindow, ipcMain, dialog, shell, Menu } = require('electron');
 const { session } = require('electron');
 const path = require('path');
 const fs = require('fs');
-const ffmpeg = require('fluent-ffmpeg');
+const { once } = require('node:events');
+const { spawn } = require('node:child_process');
+const { StreamConversion, findMediaExecutable } = require('./stream-conversion');
 
 // Settings file stored in userData
 const SETTINGS_FILE = path.join(app.getPath('userData'), 'settings.json');
@@ -56,11 +60,13 @@ let playlists = [];
 function loadPlaylists() {
   try {
     if (fs.existsSync(PLAYLISTS_FILE)) {
-      playlists = JSON.parse(fs.readFileSync(PLAYLISTS_FILE, 'utf8')) || [];
+      const stored = JSON.parse(fs.readFileSync(PLAYLISTS_FILE, 'utf8'));
+      playlists = Array.isArray(stored) ? stored.filter(entry => entry && typeof entry === 'object')
+        .map((entry, index) => ({ ...entry, id: entry.id || `legacy-${index}` })) : [];
     } else {
       // First run: initialize with default playlists
       playlists = [
-        { name: '샘플 플레이리스트', url: '', content: '#EXTM3U\n#EXTINF:-1,샘플 채널\nhttp://example.com/sample.m3u8' }
+        { id: 'sample-playlist', name: '샘플 플레이리스트', url: '', content: '#EXTM3U\n#EXTINF:-1,샘플 채널\nhttp://example.com/sample.m3u8' }
       ];
       savePlaylists(); // Save the initial playlists
     }
@@ -68,148 +74,62 @@ function loadPlaylists() {
 }
 
 function savePlaylists() {
-  try { fs.writeFileSync(PLAYLISTS_FILE, JSON.stringify(playlists, null, 2)); } catch (e) {}
+  const temporary = PLAYLISTS_FILE + '.tmp';
+  try {
+    fs.writeFileSync(temporary, JSON.stringify(playlists, null, 2), { mode: 0o600 });
+    fs.renameSync(temporary, PLAYLISTS_FILE);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
 }
 
 loadPlaylists();
 
-// ==================== FFmpeg 스트림 변환 관리 ====================
-let ffmpegProcesses = {}; // URL -> FFmpeg 프로세스
-let hlsServers = {};      // URL -> HLS 서버 정보
+const conversion = new StreamConversion();
+let playbackToken;
+let pendingCleanup = Promise.resolve();
+let externalProcess;
 
-const net = require('net');
+function stopPlayback() {
+  playbackToken = undefined;
+  const external = externalProcess;
+  externalProcess = undefined;
+  const stopping = [pendingCleanup, conversion.stop(), stopMpv(), stopChild(external)];
+  pendingCleanup = Promise.allSettled(stopping).then(() => {});
+  return pendingCleanup;
+}
 
-// 사용 가능한 포트 찾기
-function findAvailablePort(startPort = 3000) {
-  return new Promise((resolve) => {
-    const server = net.createServer();
-    server.listen(0, '127.0.0.1', () => {
-      const port = server.address().port;
-      server.close(() => resolve(port));
-    });
-    server.on('error', () => findAvailablePort(startPort + 1));
+function stopChild(child) {
+  if (!child || child.exitCode !== null || child.signalCode !== null || !child.pid) return Promise.resolve();
+  return new Promise(resolve => {
+    const force = setTimeout(() => child.kill('SIGKILL'), 650);
+    child.once('close', () => { clearTimeout(force); resolve(); });
+    child.kill();
   });
 }
 
-// FFmpeg 스트림 변환 (RTMP/MPEG-TS → HLS)
-ipcMain.handle('start-ffmpeg-stream', async (event, url) => {
+ipcMain.handle('playback:begin', async (event, token) => {
+  if (typeof token !== 'string' || token.length > 64) return;
+  const cleanup = stopPlayback();
+  playbackToken = token;
+  await cleanup;
+});
+
+ipcMain.handle('start-ffmpeg-stream', async (event, token, input, mode) => {
   try {
-    // 이미 변환 중이면 기존 HLS URL 반환
-    if (hlsServers[url]) {
-      return { ok: true, hlsUrl: hlsServers[url].hlsUrl, port: hlsServers[url].port };
-    }
-
-    // RTMP/MPEG-TS 확인
-    const isRtmp = url.startsWith('rtmp://');
-    const isMpegTs = url.endsWith('.ts') || url.includes('.ts?');
-    
-    if (!isRtmp && !isMpegTs) {
-      // HLS/M3U8은 직접 반환
-      return { ok: true, hlsUrl: url, port: null };
-    }
-
-    // 사용 가능한 포트 찾기
-    const port = await findAvailablePort();
-    const hlsUrl = `http://127.0.0.1:${port}/stream.m3u8`;
-    const tmpDir = path.join(app.getPath('userData'), 'hls-tmp');
-    
-    if (!fs.existsSync(tmpDir)) {
-      fs.mkdirSync(tmpDir, { recursive: true });
-    }
-
-    const timestamp = Date.now();
-    const segmentPath = path.join(tmpDir, `seg-%03d-${timestamp}.ts`);
-    const playlistFile = path.join(tmpDir, `playlist-${timestamp}.m3u8`);
-
-    console.log(`[FFmpeg] Converting: ${url} → HLS at http://127.0.0.1:${port}`);
-
-    // FFmpeg 프로세스 시작
-    const ffmpegCmd = ffmpeg(url)
-      .inputOptions([
-        '-rtsp_transport', 'tcp',
-        '-allowed_extensions', 'ALL',
-        '-protocol_whitelist', 'file,http,https,tcp,tls,rtmp,rtp'
-      ])
-      .outputOptions([
-        '-c:v', 'copy',           // 비디오 코덱 복사 (재인코딩 X)
-        '-c:a', 'aac',            // 오디오 AAC
-        '-f', 'hls',              // HLS 포맷
-        '-hls_time', '2',         // 세그먼트 길이 2초
-        '-hls_list_size', '5',    // 재생목록 최대 5개
-        '-hls_wrap', '10',        // 순환
-        '-hls_flags', 'delete_segments',
-        '-start_number', '0'
-      ])
-      .output(playlistFile)
-      .on('error', (err) => {
-        console.error(`[FFmpeg] Error (${url}): ${err.message}`);
-        delete ffmpegProcesses[url];
-        delete hlsServers[url];
-      })
-      .on('end', () => {
-        console.log(`[FFmpeg] Stream ended: ${url}`);
-        delete ffmpegProcesses[url];
-        delete hlsServers[url];
-      });
-
-    // 간단한 HTTP 서버로 HLS 파일 제공
-    const http = require('http');
-    const server = http.createServer((req, res) => {
-      try {
-        if (req.url === '/stream.m3u8') {
-          const content = fs.readFileSync(playlistFile, 'utf8');
-          res.writeHead(200, { 'Content-Type': 'application/vnd.apple.mpegurl' });
-          res.end(content);
-        } else if (req.url.endsWith('.ts')) {
-          const file = path.join(tmpDir, req.url.split('/').pop());
-          if (fs.existsSync(file)) {
-            res.writeHead(200, { 'Content-Type': 'video/MP2T' });
-            res.end(fs.readFileSync(file));
-          } else {
-            res.writeHead(404);
-            res.end('Not found');
-          }
-        } else {
-          res.writeHead(404);
-          res.end('Not found');
-        }
-      } catch (e) {
-        res.writeHead(500);
-        res.end(e.message);
-      }
-    });
-
-    server.listen(port, '127.0.0.1', () => {
-      console.log(`[HLS Server] Listening on port ${port}`);
-      ffmpegCmd.run();
-    });
-
-    ffmpegProcesses[url] = ffmpegCmd;
-    hlsServers[url] = { port, hlsUrl, server, tmpDir };
-
-    return { ok: true, hlsUrl, port };
-  } catch (e) {
-    console.error(`[FFmpeg] Error: ${e.message}`);
-    return { ok: false, error: e.message };
+    const url = (await playlistParser).streamUrl(input);
+    const isCurrent = () => playbackToken === token && typeof token === 'string';
+    if (!isCurrent() || !url || !['legacy', 'remux', 'hardware'].includes(mode) ||
+        !/^(?:https?|rtmps?|rtp|udp):/i.test(url)) throw new Error('지원하지 않는 변환 요청입니다');
+    await pendingCleanup;
+    return { ok: true, ...await conversion.start(url, mode, isCurrent) };
+  } catch (error) {
+    return { ok: false, error: error.message };
   }
 });
 
-// FFmpeg 스트림 중지
-ipcMain.handle('stop-ffmpeg-stream', async (event, url) => {
-  try {
-    if (ffmpegProcesses[url]) {
-      ffmpegProcesses[url].kill();
-      delete ffmpegProcesses[url];
-    }
-    if (hlsServers[url]) {
-      hlsServers[url].server.close();
-      delete hlsServers[url];
-    }
-    console.log(`[FFmpeg] Stream stopped: ${url}`);
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, error: e.message };
-  }
+ipcMain.handle('stop-ffmpeg-stream', (event, token) => {
+  if (playbackToken === token) return conversion.stop();
 });
 
 const BACKUP_DIR = path.join(app.getPath('userData'), 'playlists_backups');
@@ -252,7 +172,7 @@ ipcMain.handle('playlists:restore', async (event, filename) => {
     if (!Array.isArray(data)) return { ok: false, error: 'invalid backup' };
     // backup current before restore
     savePlaylistsBackup();
-    playlists = data.map(p => ({ id: p.id || Date.now().toString(), name: p.name||'', url: p.url||'', epgUrl: p.epgUrl||'', content: p.content||'', externalPlayerOnly: typeof p.externalPlayerOnly === 'boolean' ? p.externalPlayerOnly : false, created: p.created||new Date().toISOString() }));
+    playlists = data.map(p => ({ id: p.id || Date.now().toString(), name: p.name||'', url: p.url||'', sourceUrl: p.sourceUrl||'', epgUrl: p.epgUrl||'', content: p.content||'', externalPlayerOnly: typeof p.externalPlayerOnly === 'boolean' ? p.externalPlayerOnly : false, created: p.created||new Date().toISOString() }));
     savePlaylists();
     return { ok: true };
   } catch (e) { return { ok: false, error: e.message }; }
@@ -286,7 +206,7 @@ ipcMain.handle('settings:set', async (event, obj) => {
 ipcMain.handle('app:restart', async () => {
   try {
     app.relaunch();
-    app.exit(0);
+    app.quit();
     return { ok: true };
   } catch (e) { return { ok: false, error: e.message } }
 });
@@ -298,46 +218,33 @@ ipcMain.handle('open-external', async (event, url) => {
   } catch (e) { return { ok: false, error: e.message } }
 });
 
-ipcMain.handle('spawn-vlc', async (event, url, vlcPath) => {
-  try {
-    const { spawn } = require('child_process');
-    if (!vlcPath) {
-      if (process.platform === 'darwin') vlcPath = '/Applications/VLC.app/Contents/MacOS/VLC';
-      else if (process.platform === 'win32') vlcPath = 'C:\\Program Files\\VideoLAN\\VLC\\vlc.exe';
-      else vlcPath = 'vlc';
-    }
-    const child = spawn(vlcPath, [url], { detached: true, stdio: 'ignore' });
-    child.unref();
-    return { ok: true, pid: child.pid };
-  } catch (e) { return { ok: false, error: e.message } }
+async function spawnExternal(url, executable, token) {
+  const validated = (await playlistParser).streamUrl(url);
+  if (!validated || (token && playbackToken !== token)) throw new Error('Invalid playback request');
+  const child = spawn(executable, [validated], { stdio: 'ignore', windowsHide: true });
+  externalProcess = child;
+  child.on('error', () => {});
+  child.on('close', () => { if (externalProcess === child) externalProcess = undefined; });
+  await once(child, 'spawn');
+  return { ok: true, pid: child.pid };
+}
+
+ipcMain.handle('spawn-vlc', async (event, url, executable, token) => {
+  const defaultPath = process.platform === 'darwin' ? '/Applications/VLC.app/Contents/MacOS/VLC'
+    : process.platform === 'win32' ? 'C:\\Program Files\\VideoLAN\\VLC\\vlc.exe' : 'vlc';
+  try { return await spawnExternal(url, executable || defaultPath, token); }
+  catch (error) { return { ok: false, error: error.message }; }
 });
 
-ipcMain.handle('spawn-iina', async (event, url, iinaPath) => {
-  try {
-    const { spawn } = require('child_process');
-    if (!iinaPath) {
-      if (process.platform === 'darwin') iinaPath = '/Applications/IINA.app/Contents/MacOS/IINA';
-      else iinaPath = 'iina';
-    }
-    const child = spawn(iinaPath, [url], { detached: true, stdio: 'ignore' });
-    child.unref();
-    return { ok: true, pid: child.pid };
-  } catch (e) { return { ok: false, error: e.message } }
-});
-
-ipcMain.handle('kill-current-player', () => {
-  if (global.currentPlayerPid) {
-    try { process.kill(global.currentPlayerPid); } catch (e) {}
-    global.currentPlayerPid = null;
-  }
-});
-
-ipcMain.handle('set-current-player-pid', (event, pid) => {
-  global.currentPlayerPid = pid;
+ipcMain.handle('spawn-iina', async (event, url, executable, token) => {
+  const defaultPath = process.platform === 'darwin' ? '/Applications/IINA.app/Contents/MacOS/IINA' : 'iina';
+  try { return await spawnExternal(url, executable || defaultPath, token); }
+  catch (error) { return { ok: false, error: error.message }; }
 });
 
 // ===== MPV Player Support =====
 const os = require('os');
+const net = require('net');
 
 global.mpvProcess = null;
 global.mpvSocket = null;
@@ -350,7 +257,7 @@ global.mpvPendingRequests = new Map();
  * Get mpv socket path based on platform
  */
 function getMpvSocketPath() {
-  const sockName = `mpv-socket-${Date.now()}`;
+  const sockName = `vidlync-mpv-${process.pid}-${randomUUID().slice(0, 8)}`;
   if (process.platform === 'win32') {
     return `\\\\.\\pipe\\${sockName}`;
   } else {
@@ -358,105 +265,62 @@ function getMpvSocketPath() {
   }
 }
 
-/**
- * Find mpv executable
- */
-function findMpvExecutable() {
-  const { execSync } = require('child_process');
-  try {
-    if (process.platform === 'darwin') {
-      // Try brew first, then standard app
-      try {
-        execSync('which mpv', { stdio: 'ignore' });
-        return 'mpv';
-      } catch (e1) {
-        try {
-          execSync('ls /opt/homebrew/bin/mpv', { stdio: 'ignore' });
-          return '/opt/homebrew/bin/mpv';
-        } catch (e2) {
-          return '/usr/local/bin/mpv';
-        }
-      }
-    } else if (process.platform === 'win32') {
-      try {
-        execSync('where mpv', { stdio: 'ignore' });
-        return 'mpv';
-      } catch (e) {
-        return 'C:\\Program Files\\mpv\\mpv.exe';
-      }
-    } else {
-      try {
-        execSync('which mpv', { stdio: 'ignore' });
-        return 'mpv';
-      } catch (e) {
-        return '/usr/bin/mpv';
-      }
+function removeMpvSocket(socketPath) {
+  if (socketPath && process.platform !== 'win32') {
+    try { fs.rmSync(socketPath, { force: true }); } catch (error) {
+      console.warn('mpv socket cleanup failed:', error.code);
     }
-  } catch (e) {
-    return 'mpv'; // fallback to PATH
   }
 }
 
-ipcMain.handle('spawn-mpv', async (event) => {
+async function stopMpv() {
+  const { mpvProcess, mpvSocket, mpvSocketPath } = global;
+  global.mpvProcess = global.mpvSocket = global.mpvSocketPath = null;
+  global.mpvEventQueue.length = 0;
+  mpvSocket?.destroy();
+  await stopChild(mpvProcess);
+  removeMpvSocket(mpvSocketPath);
+}
+
+ipcMain.handle('spawn-mpv', async (event, input, token) => {
   try {
-    const { spawn } = require('child_process');
-    
-    // Kill existing mpv if running
-    if (global.mpvProcess) {
-      try { global.mpvProcess.kill(); } catch (e) {}
-      global.mpvProcess = null;
-    }
-    if (global.mpvSocket) {
-      try { global.mpvSocket.destroy(); } catch (e) {}
-      global.mpvSocket = null;
-    }
-
-    global.mpvSocketPath = getMpvSocketPath();
-    const mpvExe = findMpvExecutable();
-
-    console.log(`[IPC] Spawning mpv: ${mpvExe} with socket: ${global.mpvSocketPath}`);
-
-    // Start mpv with JSON IPC socket
-    global.mpvProcess = spawn(mpvExe, [
-      `--input-ipc-server=${global.mpvSocketPath}`,
-      '--no-terminal',
-      '--force-window=immediate',
-      '--keep-open=yes',
-      '--idle=yes'
-    ], {
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: process.platform !== 'win32'
+    const url = input ? (await playlistParser).streamUrl(input) : '';
+    if (input && (!url || playbackToken !== token)) throw new Error('Invalid playback request');
+    await pendingCleanup;
+    await stopMpv();
+    if (input && playbackToken !== token) throw new Error('재생 요청이 변경되었습니다');
+    const executable = findMediaExecutable('mpv');
+    const socketPath = getMpvSocketPath();
+    const child = spawn(executable, [
+      `--input-ipc-server=${socketPath}`,
+      '--no-terminal', '--force-window=immediate', '--keep-open=yes', '--idle=yes',
+      ...(url ? ['--hwdec=auto-safe', '--ytdl=no', '--', url] : [])
+    ], { stdio: 'ignore', windowsHide: true });
+    global.mpvProcess = child;
+    global.mpvSocketPath = socketPath;
+    child.on('error', () => {});
+    child.on('close', () => {
+      removeMpvSocket(socketPath);
+      if (global.mpvProcess === child) {
+        global.mpvProcess = null;
+        global.mpvSocket?.destroy();
+        global.mpvSocket = global.mpvSocketPath = null;
+      }
     });
-
-    if (process.platform !== 'win32') {
-      global.mpvProcess.unref();
-    }
-
-    // Handle mpv process exit
-    global.mpvProcess.on('exit', (code) => {
-      console.log(`[IPC] mpv process exited with code ${code}`);
-      global.mpvProcess = null;
-      global.mpvSocket = null;
-    });
-
-    // Log stderr
-    global.mpvProcess.stderr?.on('data', (data) => {
-      console.log(`[mpv stderr] ${data}`);
-    });
-
-    return {
-      ok: true,
-      pid: global.mpvProcess.pid,
-      socketPath: global.mpvSocketPath
-    };
-  } catch (e) {
-    return { ok: false, error: e.message };
+    await once(child, 'spawn');
+    return { ok: true, pid: child.pid, socketPath };
+  } catch (error) {
+    return { ok: false, error: error.message };
   }
 });
 
 ipcMain.handle('connect-mpv-socket', async (event, socketPath) => {
   return new Promise((resolve) => {
     try {
+      if (!global.mpvProcess || socketPath !== global.mpvSocketPath) {
+        resolve({ ok: false, error: 'Invalid mpv socket' });
+        return;
+      }
       if (global.mpvSocket) {
         try { global.mpvSocket.destroy(); } catch (e) {}
       }
@@ -475,6 +339,7 @@ ipcMain.handle('connect-mpv-socket', async (event, socketPath) => {
               try {
                 const evt = JSON.parse(line);
                 global.mpvEventQueue.push(evt);
+                if (global.mpvEventQueue.length > 300) global.mpvEventQueue.shift();
               } catch (e) {
                 console.error('[IPC] Parse error:', e.message);
               }
@@ -536,20 +401,9 @@ ipcMain.handle('get-mpv-events', async (event) => {
   }
 });
 
-ipcMain.handle('kill-mpv', async (event, pid) => {
-  try {
-    if (global.mpvProcess) {
-      try { global.mpvProcess.kill(); } catch (e) {}
-      global.mpvProcess = null;
-    }
-    if (global.mpvSocket) {
-      try { global.mpvSocket.destroy(); } catch (e) {}
-      global.mpvSocket = null;
-    }
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, error: e.message };
-  }
+ipcMain.handle('kill-mpv', async () => {
+  await stopMpv();
+  return { ok: true };
 });
 
 ipcMain.handle('win-resize', async (event, w, h) => {
@@ -610,30 +464,25 @@ function createWindow() {
     win.autoHideMenuBar = true;
   } catch (e) {}
 
+  win.on('closed', () => { stopPlayback(); });
+  win.webContents.on('will-navigate', event => event.preventDefault());
+  win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.loadFile(path.join(__dirname, '..', 'app', 'index.html'));
 }
 
 app.whenReady().then(() => {
   registerSessionHooks();
-  (async () => {
-    try {
-      // If this is a packaged app (e.g. the DMG distributed build), clear any
-      // existing playlists on first run so the DMG doesn't carry developer/test data.
-      if (app.isPackaged) {
-        try {
-          const SENTINEL = path.join(app.getPath('userData'), 'playlists_cleared_v1');
-          if (!fs.existsSync(SENTINEL)) {
-            playlists = [];
-            savePlaylists();
-            try { fs.writeFileSync(SENTINEL, String(Date.now()), 'utf8'); } catch (e) {}
-          }
-        } catch (e) {
-          // ignore sentinel errors
-        }
-      }
-    } catch (e) {}
-    createWindow();
-  })();
+  createWindow();
+});
+
+let playbackCleaned = false;
+app.on('before-quit', event => {
+  if (playbackCleaned) return;
+  event.preventDefault();
+  stopPlayback().finally(() => {
+    playbackCleaned = true;
+    app.quit();
+  });
 });
 
 app.on('window-all-closed', () => {
@@ -654,34 +503,34 @@ ipcMain.handle('dialog:openFile', async () => {
   });
   if (result.canceled) return { canceled: true };
 
+  const { MAX_PLAYLIST_BYTES } = await playlistParser;
   const files = [];
-  for (const p of result.filePaths) {
-    const content = await fs.promises.readFile(p, 'utf8');
-    files.push({ path: p, content });
+  for (const filePath of result.filePaths) {
+    try {
+      const info = await fs.promises.stat(filePath);
+      if (!info.isFile() || info.size > MAX_PLAYLIST_BYTES) throw new Error('Invalid file or file size');
+      const buffer = await fs.promises.readFile(filePath);
+      if (buffer.length > MAX_PLAYLIST_BYTES) throw new Error('File exceeds the size limit');
+      files.push({ path: filePath, content: buffer.toString('utf8') });
+    } catch (error) {
+      files.push({ path: filePath, error: error.message });
+    }
   }
   return { canceled: false, files };
 });
 
-ipcMain.handle('fetch:url', async (event, url) => {
-  return new Promise((resolve) => {
-    try {
-      const lib = url.startsWith('https') ? require('https') : require('http');
-      const req = lib.get(url, (res) => {
-        let data = '';
-        res.setEncoding('utf8');
-        res.on('data', (chunk) => data += chunk);
-        res.on('end', () => resolve({ ok: true, status: res.statusCode, url: res.responseUrl || url, content: data }));
-      });
-      req.on('error', (err) => resolve({ ok: false, error: err.message }));
-      req.setTimeout(15000, () => {
-        req.abort();
-        resolve({ ok: false, error: 'timeout' });
-      });
-    } catch (e) {
-      resolve({ ok: false, error: e.message });
-    }
-  });
-});
+const playlistParser = import('../app/parsers.mjs');
+
+async function fetchUrlContent(url) {
+  try {
+    const { playlistUrl, MAX_PLAYLIST_BYTES } = await playlistParser;
+    return await fetchText(url, { validateUrl: playlistUrl, maxBytes: MAX_PLAYLIST_BYTES });
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+}
+
+ipcMain.handle('fetch:url', (event, url) => fetchUrlContent(url));
 
 ipcMain.handle('auth:set', async (event, rule) => {
   // rule: { id?, pattern, useRegex, headers: {k:v} }
@@ -703,96 +552,129 @@ ipcMain.handle('auth:remove', async (event, id) => {
   return { ok: true };
 });
 
-// helper used internally when we need to pull remote playlist data
-async function fetchUrlContent(url) {
-  return new Promise((resolve) => {
-    try {
-      const lib = url.startsWith('https') ? require('https') : require('http');
-      const req = lib.get(url, (res) => {
-        let data = '';
-        res.setEncoding('utf8');
-        res.on('data', (chunk) => data += chunk);
-        res.on('end', () => resolve({ ok: true, status: res.statusCode, url: res.responseUrl || url, content: data }));
-      });
-      req.on('error', (err) => resolve({ ok: false, error: err.message }));
-      req.setTimeout(10000, () => {
-        req.abort();
-        resolve({ ok: false, error: 'timeout' });
-      });
-    } catch (e) {
-      resolve({ ok: false, error: e.message });
-    }
-  });
+function parseStoredPlaylist(parser, playlist) {
+  return parser.readPlaylist(playlist.content, playlist.sourceUrl || playlist.url);
 }
 
-ipcMain.handle('playlists:list', async () => {
-  loadPlaylists();
-
-  // attempt to refresh any playlists that have a remote HTTP(S) URL.
-  // this will run synchronously so the first call from the renderer
-  // (typically on startup) will include updated data.  If a fetch
-  // fails we silently ignore it.
-  let changed = false;
-  const tasks = playlists.map(async (p) => {
-    if (p.url && /^https?:\/\//.test(p.url)) {
-      try {
-        const r = await fetchUrlContent(p.url);
-        if (r.ok && typeof r.content === 'string' && r.content !== p.content) {
-          p.content = r.content;
-          changed = true;
-        }
-      } catch (e) {
-        // ignore individual fetch errors
-      }
+function resolvedPlaylist(parser, playlist, catalog) {
+  const result = parseStoredPlaylist(parser, playlist);
+  if (result.format !== 'channel-metadata') return result;
+  const m3uChannels = catalog.flatMap(entry => {
+    if (entry.id === playlist.id) return [];
+    try {
+      const parsed = parseStoredPlaylist(parser, entry);
+      return parsed.format === 'm3u' ? parsed.channels.map(channel => ({
+        ...channel, epgUrl: entry.epgUrl, externalPlayerOnly: entry.externalPlayerOnly
+      })) : [];
+    } catch {
+      return [];
     }
   });
-  try { await Promise.all(tasks); } catch(e){}
-  if (changed) savePlaylists();
+  return parser.resolveMetadata(result, m3uChannels);
+}
 
-  return { playlists: playlists.map(p => ({ id: p.id, name: p.name, url: p.url, epgUrl: p.epgUrl, externalPlayerOnly: p.externalPlayerOnly, created: p.created })), changed };
+function savePlaylistContent(parser, input) {
+  loadPlaylists();
+  const existing = input.id ? playlists.find(entry => entry.id === input.id) : undefined;
+  if (input.url && !parser.playlistUrl(input.url)) throw new Error('Invalid playlist URL');
+  if (input.epgUrl && !parser.playlistUrl(input.epgUrl)) throw new Error('Invalid EPG URL');
+  const playlist = {
+    ...existing,
+    ...input,
+    id: existing?.id || randomUUID(),
+    created: existing?.created || new Date().toISOString()
+  };
+  if (existing && existing.url !== playlist.url && (!input.sourceUrl || input.sourceUrl === existing.sourceUrl)) {
+    playlist.sourceUrl = '';
+  }
+  const result = resolvedPlaylist(parser, playlist, playlists);
+  if (!result.channels.length && result.failed) throw new Error(`No valid channels (${result.failed} failed)`);
+  savePlaylistsBackup();
+  playlists = existing ? playlists.map(entry => entry.id === playlist.id ? playlist : entry) : [...playlists, playlist];
+  try { savePlaylists(); } catch (error) { loadPlaylists(); throw error; }
+  return { ok: true, playlist, stats: parser.playlistStats(result) };
+}
+
+const refreshes = new Map();
+
+async function refreshPlaylist(id) {
+  const parser = await playlistParser;
+  loadPlaylists();
+  const initial = playlists.find(entry => entry.id === id);
+  if (!initial?.url) return { ok: false, error: 'Remote playlist not found' };
+  const fetched = await fetchUrlContent(initial.url);
+  if (!fetched.ok) return fetched;
+  try {
+    loadPlaylists();
+    const latest = playlists.find(entry => entry.id === id);
+    if (!latest || latest.url !== initial.url || latest.content !== initial.content) {
+      throw new Error('Playlist changed during refresh');
+    }
+    const changed = fetched.content !== latest.content || fetched.url !== (latest.sourceUrl || latest.url);
+    if (changed) return { ...savePlaylistContent(parser, { id, content: fetched.content, sourceUrl: fetched.url }), changed };
+    return { ok: true, changed, stats: parser.playlistStats(resolvedPlaylist(parser, latest, playlists)) };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+}
+
+function refreshOnce(id) {
+  if (!refreshes.has(id)) {
+    refreshes.set(id, refreshPlaylist(id).finally(() => refreshes.delete(id)));
+  }
+  return refreshes.get(id);
+}
+
+ipcMain.handle('playlists:refresh', (event, id) => refreshOnce(id));
+
+ipcMain.handle('playlists:list', async (event, refresh = false) => {
+  loadPlaylists();
+  const results = refresh === true
+    ? await Promise.all(playlists.filter(entry => entry.url).map(entry => refreshOnce(entry.id)))
+    : [];
+  return {
+    playlists: playlists.map(({ content, sourceUrl, ...entry }) => entry),
+    changed: results.some(result => result.changed),
+    failed: results.filter(result => !result.ok).length
+  };
 });
 
 ipcMain.handle('playlists:get', async (event, id) => {
   loadPlaylists();
-  const p = playlists.find(x => x.id === id);
-  if (!p) return { ok: false, error: 'not found' };
-  return { ok: true, playlist: p };
+  const playlist = playlists.find(entry => entry.id === id);
+  return playlist ? { ok: true, playlist } : { ok: false, error: 'not found' };
 });
 
-ipcMain.handle('playlists:add', async (event, pl) => {
-  // pl: { id?, name, url, content }
-  if (!pl) return { ok: false, error: 'invalid' };
-  // create backup before mutating
-  try { savePlaylistsBackup(); } catch (e) {}
-  // ensure we have the latest
-  loadPlaylists();
-  // If updating existing playlist, merge to preserve existing content/created
-  const existing = playlists.find(x => x.id === pl.id);
-  if (existing) {
-    const merged = {
-      id: existing.id,
-      name: typeof pl.name === 'string' ? pl.name : existing.name || '',
-      url: typeof pl.url === 'string' ? pl.url : existing.url || '',
-      epgUrl: typeof pl.epgUrl === 'string' ? pl.epgUrl : existing.epgUrl || '',
-      content: (typeof pl.content === 'string' && pl.content.length) ? pl.content : existing.content || '',
-      externalPlayerOnly: typeof pl.externalPlayerOnly === 'boolean' ? pl.externalPlayerOnly : existing.externalPlayerOnly || false,
-      created: existing.created || new Date().toISOString()
-    };
-    playlists = playlists.filter(x => x.id !== merged.id);
-    playlists.push(merged);
-    savePlaylists();
-    return { ok: true, playlist: merged };
+ipcMain.handle('playlists:channels', async (event, id) => {
+  try {
+    const parser = await playlistParser;
+    loadPlaylists();
+    const playlist = playlists.find(entry => entry.id === id);
+    if (!playlist) throw new Error('Playlist not found');
+    const result = resolvedPlaylist(parser, playlist, playlists);
+    return { ok: true, channels: result.channels, stats: parser.playlistStats(result) };
+  } catch (error) {
+    return { ok: false, error: error.message };
   }
-  // new playlist
-  if (!pl.id) pl.id = Date.now().toString();
-  pl.created = new Date().toISOString();
-  pl.epgUrl = pl.epgUrl || '';
-  pl.content = pl.content || '';
-  pl.externalPlayerOnly = pl.externalPlayerOnly || false;
-  playlists = playlists.filter(x => x.id !== pl.id);
-  playlists.push(pl);
-  savePlaylists();
-  return { ok: true, playlist: pl };
+});
+
+ipcMain.handle('playlists:add', async (event, input) => {
+  try {
+    if (!input || typeof input !== 'object') throw new Error('Invalid playlist');
+    const { id, name, url, epgUrl, content, sourceUrl, externalPlayerOnly } = input;
+    const fields = { id, name, url, epgUrl, content, sourceUrl, externalPlayerOnly };
+    for (const [key, value] of Object.entries(fields)) {
+      if (value === undefined) delete fields[key];
+      else if (typeof value !== (key === 'externalPlayerOnly' ? 'boolean' : 'string')) {
+        throw new Error(`Invalid ${key}`);
+      }
+    }
+    const parser = await playlistParser;
+    if (sourceUrl && !parser.playlistUrl(sourceUrl)) throw new Error('Invalid source URL');
+    return savePlaylistContent(parser, fields);
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
 });
 
 ipcMain.handle('playlists:remove', async (event, id) => {
@@ -812,6 +694,7 @@ ipcMain.handle('playlists:update', async (event, newList) => {
       id: p.id || Date.now().toString(),
       name: p.name || '',
       url: p.url || '',
+      sourceUrl: p.sourceUrl || '',
       epgUrl: p.epgUrl || '',
       content: p.content || '',
       externalPlayerOnly: typeof p.externalPlayerOnly === 'boolean' ? p.externalPlayerOnly : false,
@@ -855,6 +738,7 @@ ipcMain.handle('playlists:import', async (event) => {
       id: p.id || Date.now().toString(),
       name: p.name || '',
       url: p.url || '',
+      sourceUrl: p.sourceUrl || '',
       epgUrl: p.epgUrl || '',
       content: p.content || '',
       externalPlayerOnly: typeof p.externalPlayerOnly === 'boolean' ? p.externalPlayerOnly : false,

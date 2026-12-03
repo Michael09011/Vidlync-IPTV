@@ -6,7 +6,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
   authSet: (rule) => ipcRenderer.invoke('auth:set', rule),
   authList: () => ipcRenderer.invoke('auth:list'),
   authRemove: (id) => ipcRenderer.invoke('auth:remove', id),
-  playlistsList: () => ipcRenderer.invoke('playlists:list'),
+  playlistsList: (refresh) => ipcRenderer.invoke('playlists:list', refresh),
+  playlistsRefresh: (id) => ipcRenderer.invoke('playlists:refresh', id),
+  playlistsChannels: (id) => ipcRenderer.invoke('playlists:channels', id),
   playlistsAdd: (pl) => ipcRenderer.invoke('playlists:add', pl),
   playlistsRemove: (id) => ipcRenderer.invoke('playlists:remove', id),
   playlistsGet: (id) => ipcRenderer.invoke('playlists:get', id),
@@ -23,12 +25,15 @@ contextBridge.exposeInMainWorld('electronAPI', {
   ,settingsSet: (obj) => ipcRenderer.invoke('settings:set', obj)
   ,appRestart: () => ipcRenderer.invoke('app:restart')
   ,openExternal: (url) => ipcRenderer.invoke('open-external', url)
-  ,spawnVlc: (url, path) => ipcRenderer.invoke('spawn-vlc', url, path)
-  ,spawnIina: (url, path) => ipcRenderer.invoke('spawn-iina', url, path)
-  ,killCurrentPlayer: () => ipcRenderer.invoke('kill-current-player')
-  ,setCurrentPlayerPid: (pid) => ipcRenderer.invoke('set-current-player-pid', pid)
-  // FFmpeg 스트림 변환 (RTMP/MPEG-TS → HLS)
-  ,startFFmpegStream: (url) => ipcRenderer.invoke('start-ffmpeg-stream', url)
-  ,stopFFmpegStream: (url) => ipcRenderer.invoke('stop-ffmpeg-stream', url)
+  ,spawnVlc: (url, path, token) => ipcRenderer.invoke('spawn-vlc', url, path, token)
+  ,spawnIina: (url, path, token) => ipcRenderer.invoke('spawn-iina', url, path, token)
+  ,beginPlayback: (token) => ipcRenderer.invoke('playback:begin', token)
+  ,startFFmpegStream: (token, url, mode) => ipcRenderer.invoke('start-ffmpeg-stream', token, url, mode)
+  ,stopFFmpegStream: (token) => ipcRenderer.invoke('stop-ffmpeg-stream', token)
+  ,spawnMpv: (url, token) => ipcRenderer.invoke('spawn-mpv', url, token)
+  ,connectMpvSocket: (socketPath) => ipcRenderer.invoke('connect-mpv-socket', socketPath)
+  ,sendMpvCommand: (request) => ipcRenderer.invoke('send-mpv-command', request)
+  ,getMpvEvents: () => ipcRenderer.invoke('get-mpv-events')
+  ,killMpv: () => ipcRenderer.invoke('kill-mpv')
   ,winResize: (w, h) => ipcRenderer.invoke('win-resize', w, h)
 });

@@ -12,7 +12,7 @@
   "favoritesOnly": "仅收藏",
   "clearCache": "清除缓存",
   "autoBackup": "自动备份",
-  "autoRefreshM3U": "自动刷新M3U",
+  "autoRefreshPlaylists": "自动刷新播放列表",
   "autoRefreshEPG": "自动刷新EPG",
   "enableEPG": "启用EPG功能",
   "networkBuffer": "网络缓冲",
