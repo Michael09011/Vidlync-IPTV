@@ -1,192 +1,74 @@
-# Vidlync App v0.1.3 - Cross Platform (Mac OS, Win OS)
+# Vidlync IPTV
 
-[![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg)](https://shields.io/)
-[![Platform](https://img.shields.io/badge/platform-macOS%20|%20Windows-blue.svg)](https://github.com)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Node.js](https://img.shields.io/badge/node.js-18%2B-brightgreen.svg)](https://nodejs.org/)
-[![Electron](https://img.shields.io/badge/electron-26.0.0-9feaf9.svg)](https://www.electronjs.org/)
-[![VS Code](https://img.shields.io/badge/VS%20Code-007ACC?style=flat-square&logo=visual-studio-code&logoColor=white)](https://code.visualstudio.com/)
-[![GitHub Copilot](https://img.shields.io/badge/GitHub%20Copilot-000000?style=flat-square&logo=github&logoColor=white)](https://github.com/features/copilot)
-[![MPV Support](https://img.shields.io/badge/mpv-player-important.svg)](https://mpv.io/)
-[![Release](https://img.shields.io/badge/release-download-brightgreen.svg)](https://github.com/Michael09011/Vidlync/releases/tag/Vidlync)
-[![Mobile App](https://img.shields.io/badge/Mobile%20App-View%20on%20GitHub-blue)](https://github.com/Michael09011/IPTV-Mobile-APP)
-[![Korean](https://img.shields.io/badge/Korean-README-blue)](README.ko.md)
-[![Japanese](https://img.shields.io/badge/Japanese-README-blue)](README.ja.md)
+Vidlync는 M3U와 JSON 재생목록을 불러와 채널을 검색하고 재생하는 Electron 기반 데스크톱 앱입니다. 내장 플레이어는 HLS.js를 사용하며, 필요에 따라 외부 mpv, VLC, IINA를 사용할 수 있습니다.
 
 <p align="center">
-  <img width="200" height="200" alt="Vidlync App Icon" src="build/icon.png" />
+  <img width="120" height="120" alt="Vidlync 앱 아이콘" src="build/icon.png" />
 </p>
 
+[日本語](README.ja.md) · [릴리스](https://github.com/Michael09011/Vidlync-IPTV/releases) · [MIT 라이선스](LICENSE)
 
-Electron-based Vidlync desktop app (playlist loading, channel playback, MPV/VLC player support, EPG, auto backup, Japanese broadcast support, etc.).
+## 재생목록 추가
 
-## 🏗️ Tech Stack
+1. 상단의 **플레이리스트 추가**를 누릅니다.
+2. 로컬 M3U·M3U8·JSON 파일을 선택하거나 원본 파일의 Raw URL을 입력합니다. 원격 파일의 형식은 URL 확장자와 관계없이 응답 본문으로 판단합니다.
+3. 재생목록에서 **채널 보기**를 누르고 채널을 선택합니다.
 
-### 🖥️ Frontend
-![HTML5](https://img.shields.io/badge/HTML5-E34F26?style=flat-square&logo=html5&logoColor=white)
-![CSS3](https://img.shields.io/badge/CSS3-1572B6?style=flat-square&logo=css3&logoColor=white)
-![JavaScript](https://img.shields.io/badge/JavaScript-F7DF1E?style=flat-square&logo=javascript&logoColor=black)
-![Electron](https://img.shields.io/badge/Electron-191970?style=flat-square&logo=electron&logoColor=white)
+| 입력 형식 | 동작 |
+| --- | --- |
+| M3U·M3U8 | 채널의 스트림 주소와 이름, 로고, 그룹, EPG ID를 불러옵니다. |
+| 스트림 주소가 있는 JSON | 채널 배열의 `stream_url`과 `stream_type`을 사용합니다. `stream_type`이 `hls`이면 `.m3u8` 확장자가 없는 주소도 HLS로 처리합니다. 카테고리와 방송국 설명도 표시합니다. |
+| 채널 메타데이터 JSON | 채널 별칭과 화질별 이름을 등록된 M3U 채널과 매칭합니다. 여러 스트림이 일치하면 대체 스트림을 선택할 수 있고, 일치하는 주소가 없으면 재생 불가로 표시합니다. |
 
-- **Renderer Process**: HTML5 + CSS3 + Vanilla JavaScript
-- **HLS.js**: HLS/M3U8 stream playback
-- **Shaka Player**: DASH and SmoothStreaming support
-- **Video.js**: Video player framework
-- **MPV Adapter**: JSON-IPC controlled mpv player support (RTMP, MPEG-TS, etc.)
-- **UI Framework**: Electron Renderer Process
-- **Location**: `app/` directory
+가져오기 결과는 완료 알림에서 확인할 수 있습니다. 원격 재생목록은 수동 또는 설정한 주기에 따라 갱신할 수 있으며, 갱신에 실패하면 마지막으로 검증된 캐시를 사용합니다.
 
-### ⚙️ Backend
-![Node.js](https://img.shields.io/badge/Node.js-339933?style=flat-square&logo=node.js&logoColor=white)
-![Electron](https://img.shields.io/badge/Electron%20Main-191970?style=flat-square&logo=electron&logoColor=white)
-![JavaScript](https://img.shields.io/badge/JavaScript-F7DF1E?style=flat-square&logo=javascript&logoColor=black)
+## 내장 재생과 HEVC
 
-- **Main Process**: Node.js + Electron Main Process
-- **API**: Preload Scripts & IPC Communication
-- **mpv Integration**: External mpv process control (JSON-IPC socket)
-- **Location**: `src/` directory
+**자동 모드**에서는 원본 스트림을 먼저 내장 플레이어로 재생합니다. 코덱 호환성 오류가 발생하면, 브라우저가 HEVC의 `hvc1` 형식을 지원하는 경우 컨테이너를 바꿔 먼저 재생을 시도합니다. Apple Silicon에서는 필요할 때 FFmpeg와 VideoToolbox로 HEVC 영상을 H.264로 변환한 뒤 같은 내장 화면에서 재생합니다. 소프트웨어 영상 인코딩은 자동으로 사용하지 않습니다.
 
-## 📺 Player Support
+설정에서 **내장 플레이어 우선**, **외부 mpv 우선**, **HEVC 하드웨어 변환**, **외부 mpv 자동 전환 허용**을 선택할 수 있습니다. 자동 모드에서 mpv로 전환하려면 **외부 mpv 자동 전환 허용**을 켜야 합니다.
 
-### Internal Players
-- **HLS.js**: M3U8, HLS streams (default)
-- **Shaka Player**: DASH, SmoothStreaming
-- **Video.js**: General video player
-- **Native HTML5 Video**: MP4, WebM, Ogg
+- **Apple Silicon macOS**에서는 하드웨어 변환에 ARM64 `ffmpeg`와 `ffprobe`가 필요합니다. 외부 mpv를 함께 사용하려면 Homebrew에서 `brew install ffmpeg mpv`로 설치할 수 있습니다.
+- **Windows**에서는 GPU·드라이버와 Electron의 코덱 지원에 따라 HEVC 직접 재생 여부가 달라집니다. 현재 Windows용 하드웨어 변환은 구현되어 있지 않습니다. 외부 재생을 쓰려면 [mpv](https://mpv.io/)를 설치하고 `mpv.exe`를 시스템에서 찾을 수 있도록 PATH에 추가합니다.
+- FFmpeg, FFprobe, mpv 실행 파일은 앱 패키지에 포함되지 않습니다.
 
-### MPV Player (New Feature!)
+Apple Silicon 검증 환경에서 TBS의 H.264 방송은 직접 재생됐고, NTV HD·TV Osaka·TBS News는 하드웨어 변환 후 내장 플레이어에서 재생됐습니다. Windows 빌드와 실방송 재생은 별도로 검증해야 합니다.
 
-- **External Process Execution**: MPV player runs as a separate external process.
-- **JSON-IPC Control**: Controlled from Electron main process via JSON-IPC socket.
-- **Multiple Format Support**: RTMP, MPEG-TS, HLS, DASH, and various stream formats.
-- **High Performance Playback**: Hardware acceleration and advanced video filtering.
-- **Settings**: External player path can be specified, with automatic default path detection.
+## 채널 관리
 
-## 🎨 App Icon
+- **검색 및 분류**에서 채널명, 그룹, EPG ID, 방송국 설명 등으로 검색하고 카테고리로 필터링할 수 있습니다.
+- **즐겨찾기**는 채널 옆 별 버튼으로 등록합니다. 목록을 JSON으로 내보내거나 파일에서 불러올 수 있습니다.
+- **EPG**는 설정에서 켜고 재생목록별로 XMLTV 주소를 등록합니다. 채널의 EPG ID가 일치할 때 현재 방송 정보를 표시합니다.
+- **재생목록 백업**은 설정에서 관리할 수 있습니다. 현재 패키지는 첫 실행 시 기존 재생목록을 초기화하지 않습니다.
 
-Refer to [Build Guide](BUILD_GUIDE.md) for icon generation details.
+## 개발 및 빌드
 
-## 📥 Download
+저장소에서 잠금 파일에 기록된 의존성을 설치한 뒤 실행합니다.
 
-Download the latest release:
-
-🔗 **[Go to Release Page](https://github.com/Michael09011/Vidlync/releases/tag/Vidlync)**
-
-- 🍎 **macOS**: DMG file
-- 🪟 **Windows**: NSIS installer
-
-## 🚀 Quick Start
-
-1. **Install Dependencies**
-   ```bash
-   npm install
-   ```
-2. **Run in Development Mode**
-   ```bash
-   npm start
-   ```
-
-For build, deployment, and detailed settings guide, refer to [Build Guide](BUILD_GUIDE.md).
-
-## ⚠️ Important Behavior / Notes
-
-- **Playlist Initialization on First Run**
-  - Packaged (bundled) apps initialize existing `playlists.json` to an empty array on first run.
-  - Initialization happens only once, creating a `playlists_cleared_v1` (sentinel) file in the user data folder to prevent re-initialization.
-  - To re-verify initialization in development, delete the sentinel file from the app's `userData` folder.
-
-- **Sidebar Toggle**
-  - Fixed toggle button (◀/▶) in top-left corner. Clicking toggles sidebar expand/collapse.
-  - Toggle updates layout directly without interrupting video playback.
-
-- **Code Signing / Notarization**
-  - Current builds are not code-signed. For distribution (including outside App Store), sign with Apple Developer account's Developer ID certificate and notarize.
-  - Refer to [Build Guide](BUILD_GUIDE.md) for details.
-
-## 📂 Project Structure
-
-- **Frontend**: `app/` (HTML, CSS, Vanilla JavaScript)
-- **Backend**: `src/` (Main Process, Preload Scripts)
-- **Build Output**: `dist/` (`.dmg`, `.exe`, etc.)
-- **Resources**: `assets/`, `build/` (icons, etc.)
-
-## 🔐 Authentication for Streams
-
-HTTP headers can be added for specific URL patterns.
-
-```javascript
-// Add Authorization header
-window.electronAPI.authSet({
-  pattern: 'example.com',
-  useRegex: false,
-  headers: { Authorization: 'Bearer TOKEN' }
-});
-
-// List configured authentications
-window.electronAPI.authList().then(console.log);
+```bash
+npm ci
+npm start
 ```
 
-## 💻 System Requirements
+| 대상 | 명령 | 산출물 |
+| --- | --- | --- |
+| macOS | `npm run dist:mac` | 기본 설정은 유니버설 DMG |
+| Windows | `npm run dist:win` | NSIS 설치 파일, 포터블 EXE |
 
-- **macOS**: 10.13+
-- **Windows**: Windows 7+
-- **Node.js**: 18.0.0+
-- **Disk Space**: Minimum 200MB
+기본 산출물 폴더는 `dist/`입니다. [macOS 빌드 가이드](BUILD_GUIDE.md) · [Windows 빌드 가이드](BUILD_WINDOWS.md)
 
-## ⭐ Favorites Feature Usage
+회귀 테스트 실행 명령입니다. 실제 JSON 샘플을 함께 검증하려면 `TV_JSON`과 `CHANNELS_JSON` 환경 변수에 각 파일의 경로를 지정합니다.
 
-- **Add to Favorites**: Click the star (☆) button in the channel list to add to favorites. Added items show filled star (★).
-- **Manage Favorites**: Click `Favorites (N)` button in the left sidebar to open favorites management modal. Edit name/group or play/delete items.
-- **Search/Filter**: Enter multiple tokens in search box on channel screen to filter items containing all tokens in name/group/TVG/URL. Check `Favorites only` to filter to favorites.
-- **EPG Feature**: Current broadcast info shown for each channel. Can be enabled/disabled in settings, EPG URL specifiable per playlist.
-- **Auto Refresh**: Set M3U and EPG data auto-refresh every 6/12/24 hours. Toast notifications on refresh.
-- **Export/Import**: Export/import favorites list as JSON (browser download).
-- **File Sync**: Added save/load to system files. Use `Save to File` / `Load from File` buttons to save/load directly to local files.
+```bash
+node --test test/playlist-ipc.test.cjs test/playlists.test.mjs
+```
 
-## 🧪 Simple Testing
+## 프로젝트 구조
 
-1. **Run App**:
-   ```bash
-   npm start
-   ```
-2. **Load Playlist**: Click `Load` in top-left to load m3u file or URL.
-3. **Enter Channel Screen**: Click `View Channels` on playlist.
-4. **Add/Remove Favorites**: Click star button on channel items to add/remove.
-5. **Save/Load Favorites File**: Use `Save to File` button to save favorites.json, `Load from File` to reload.
+| 폴더 | 역할 |
+| --- | --- |
+| `app/` | 화면, 재생목록 파서, HLS 재생 및 전환 |
+| `src/` | Electron 메인 프로세스, 파일·네트워크 처리, FFmpeg·mpv 실행 |
+| `test/` | 가져오기, 메타데이터 매칭, 원격 갱신 및 캐시 회귀 테스트 |
 
-## 📱 Windows MPV Installation and Usage Guide
-
-To use MPV player on Windows, follow these steps.
-
-1. Install MPV
-   - Using Chocolatey:
-     - Run `choco install mpv` in admin PowerShell
-   - Using Scoop:
-     - `scoop install mpv`
-   - Or download Windows build from https://mpv.io/ and extract
-2. Verify MPV Path
-   - Copy `mpv.exe` location.
-   - Example: `C:\Program Files\mpv\mpv.exe`
-3. Configure in Vidlync
-   - Click settings button
-   - Enable "Use External Player"
-   - Enter `mpv.exe` path as external player path
-4. Test MPV Playback
-   - Select channel from playlist and play
-   - If issues, recheck path and permissions
-
-Additional Tips:
-- Use `mpv.conf` to adjust buffer, cache, subtitles, etc.
-- If UAC permission issues on Windows, run as administrator.
-
----
-
-## 📝 License
-
-© 2026 Michael. All rights reserved.
-
-MIT License - see LICENSE file for details
-
----
-
-If you have issues or want additional improvements (group folder tree, remote sync, etc.), please open an issue.
+[라이선스 전문](LICENSE)
