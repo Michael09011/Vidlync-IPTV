@@ -1,12 +1,22 @@
 # Vidlync IPTV
 
+[![플랫폼](https://img.shields.io/badge/%ED%94%8C%EB%9E%AB%ED%8F%BC-macOS%20%7C%20Windows-blue)](#개발-및-빌드)
+[![MIT 라이선스](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
+[![Node.js](https://img.shields.io/badge/Node.js-18%2B-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org/)
+[![Electron](https://img.shields.io/badge/Electron-26.6.10-9feaf9?logo=electron&logoColor=black)](https://www.electronjs.org/)
+[![HLS.js](https://img.shields.io/badge/HLS.js-1.6.15-orange)](#내장-재생과-hevc)
+[![mpv 지원](https://img.shields.io/badge/mpv-%EC%99%B8%EB%B6%80%20%EC%9E%AC%EC%83%9D-6B3FA0)](#내장-재생과-hevc)
+[![VS Code](https://img.shields.io/badge/VS%20Code-007ACC?logo=visualstudiocode&logoColor=white)](https://code.visualstudio.com/)
+[![GitHub Copilot](https://img.shields.io/badge/GitHub%20Copilot-181717?logo=githubcopilot&logoColor=white)](https://github.com/features/copilot)
+[![릴리스](https://img.shields.io/badge/GitHub-%EB%A6%B4%EB%A6%AC%EC%8A%A4-brightgreen?logo=github)](https://github.com/Michael09011/Vidlync-IPTV/releases)
+[![모바일 앱](https://img.shields.io/badge/GitHub-%EB%AA%A8%EB%B0%94%EC%9D%BC%20%EC%95%B1-blue?logo=github)](https://github.com/Michael09011/IPTV-Mobile-APP)
+[![일본어 README](https://img.shields.io/badge/README-%E6%97%A5%E6%9C%AC%E8%AA%9E-blue)](README.ja.md)
+
 Vidlync는 M3U와 JSON 재생목록을 불러와 채널을 검색하고 재생하는 Electron 기반 데스크톱 앱입니다. 내장 플레이어는 HLS.js를 사용하며, 필요에 따라 외부 mpv, VLC, IINA를 사용할 수 있습니다.
 
 <p align="center">
   <img width="120" height="120" alt="Vidlync 앱 아이콘" src="build/icon.png" />
 </p>
-
-[日本語](README.ja.md) · [릴리스](https://github.com/Michael09011/Vidlync-IPTV/releases) · [MIT 라이선스](LICENSE)
 
 ## 재생목록 추가
 
