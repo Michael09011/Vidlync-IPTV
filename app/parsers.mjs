@@ -1,7 +1,14 @@
+import { streamHeaders } from './stream-headers.mjs';
+
 function parseM3U(content, sourcePath) {
   const lines = content.split(/\r?\n/).map(l => l.trim());
   const items = [];
   let current = {};
+  function setHeader(key, value) {
+    const field = key.toLowerCase() === 'http-user-agent' ? 'userAgent'
+      : /^(?:http-referrer|http-referer)$/i.test(key) ? 'referer' : '';
+    if (field) current.headers = { ...current.headers, [field]: value };
+  }
   for (const line of lines) {
     if (!line) continue;
     if (line.startsWith('#EXTINF')) {
@@ -22,7 +29,11 @@ function parseM3U(content, sourcePath) {
         if (key.toLowerCase() === 'tvg-name') current.tvgName = val;
         if (/^(tvg-id|tvgid|id)$/i.test(key)) current.tvgId = val;
         if (/^(group-title|group)$/i.test(key)) current.group = val;
+        setHeader(key, val);
       }
+    } else if (/^#EXTVLCOPT:/i.test(line)) {
+      const match = /^#EXTVLCOPT:([^=]+)=(.*)$/i.exec(line);
+      if (match) setHeader(match[1].trim(), match[2].trim());
     } else if (line.startsWith('#')) {
       // skip other comments
     } else {
@@ -181,7 +192,7 @@ export function readPlaylist(content, sourcePath = '') {
     const url = streamUrl(item.url, extended ? source : '');
     if (!url || (!extended && !/^[a-z][a-z\d+.-]*:\/\//i.test(item.url))) return [];
     return [{
-      ...item, url, logo: validatedUrl(item.logo, webProtocols, source),
+      ...item, url, headers: streamHeaders(item.headers), logo: validatedUrl(item.logo, webProtocols, source),
       name: extended ? item.name : `item ${index + 1}`
     }];
   });
@@ -217,7 +228,7 @@ export function resolveMetadata(result, m3uChannels = []) {
       }
       const alternatives = [...streams.values()];
       const primary = alternatives[0];
-      return { ...channel, url: primary?.url || '', streamType: primary?.streamType,
+      return { ...channel, url: primary?.url || '', streamType: primary?.streamType, headers: primary?.headers,
         source: primary?.source || channel.source, logo: channel.logo || primary?.logo || '',
         tvgId: channel.tvgId || primary?.tvgId || '', epgUrl: primary?.epgUrl,
         externalPlayerOnly: primary?.externalPlayerOnly, fallbackTvgId: primary?.tvgId, alternatives };

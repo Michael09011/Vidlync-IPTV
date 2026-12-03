@@ -50,9 +50,9 @@ function processOutput(child) {
   });
 }
 
-function runProbe(job, url) {
+function runProbe(job, url, headers) {
   const child = spawn(findMediaExecutable('ffprobe'), [
-    '-v', 'error', ...inputOptions, '-analyzeduration', '3000000', '-probesize', '1500000',
+    '-v', 'error', ...inputOptions, ...headers, '-analyzeduration', '3000000', '-probesize', '1500000',
     '-show_entries', 'stream=codec_type,codec_name,codec_tag_string,profile,width,height,avg_frame_rate,r_frame_rate:format=format_name',
     '-of', 'json', url
   ], { signal: job.abort.signal, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
@@ -124,7 +124,7 @@ class StreamConversion {
     if (job.directory) await fs.promises.rm(job.directory, { recursive: true, force: true });
   }
 
-  async start(url, mode, isCurrent) {
+  async start(url, mode, isCurrent, headers = {}) {
     await this.stop();
     if (!isCurrent()) throw new Error('재생 요청이 변경되었습니다');
     const job = { abort: new AbortController() };
@@ -134,7 +134,12 @@ class StreamConversion {
       if (mode === 'hardware' && (process.platform !== 'darwin' || process.arch !== 'arm64')) {
         throw new Error('HEVC 하드웨어 변환은 macOS Apple Silicon에서 지원됩니다');
       }
-      const probe = mode === 'legacy' ? {} : await runProbe(job, url);
+      const headerOptions = [];
+      if (/^https?:/i.test(url)) {
+        if (headers.userAgent) headerOptions.push('-user_agent', headers.userAgent);
+        if (headers.referer) headerOptions.push('-referer', headers.referer);
+      }
+      const probe = mode === 'legacy' ? {} : await runProbe(job, url, headerOptions);
       if (mode !== 'legacy' && probe.streams?.find(stream => stream.codec_type === 'video')?.codec_name !== 'hevc') {
         throw new Error('HEVC 비디오를 확인하지 못했습니다');
       }
@@ -145,7 +150,7 @@ class StreamConversion {
       const segmentedMp4 = mode === 'remux';
       const hardware = mode === 'hardware' ? ['-hwaccel', 'videotoolbox', '-hwaccel_output_format', 'videotoolbox_vld'] : [];
       const child = spawn(ffmpeg, [
-        '-hide_banner', '-loglevel', 'warning', '-nostdin', ...inputOptions, ...hardware,
+        '-hide_banner', '-loglevel', 'warning', '-nostdin', ...inputOptions, ...headerOptions, ...hardware,
         '-i', url, '-map', '0:v:0', '-map', '0:a:0?', ...outputArguments(mode, probe),
         '-f', 'hls', '-hls_time', '2', '-hls_list_size', '5', '-hls_delete_threshold', '2',
         '-hls_flags', 'delete_segments+temp_file',

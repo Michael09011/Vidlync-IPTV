@@ -1,10 +1,8 @@
 {
   "playbackMode": "재생 방식",
-  "playbackAuto": "자동 모드",
   "playbackInternal": "내장 플레이어 우선",
   "playbackMpv": "외부 mpv 우선",
   "hevcHardware": "HEVC 하드웨어 변환",
-  "mpvFallback": "외부 mpv 자동 전환 허용",
   "playbackDependencies": "하드웨어 변환에는 FFmpeg, 외부 재생에는 mpv가 필요합니다.",
   "codecPlaybackFailed": "코덱 재생 실패",
   "playbackNetworkError": "네트워크 오류",

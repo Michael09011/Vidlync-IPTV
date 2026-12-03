@@ -1,10 +1,8 @@
 {
   "playbackMode": "Playback mode",
-  "playbackAuto": "Automatic",
   "playbackInternal": "Prefer internal player",
   "playbackMpv": "Prefer external mpv",
   "hevcHardware": "HEVC hardware transcoding",
-  "mpvFallback": "Allow automatic external mpv fallback",
   "playbackDependencies": "Hardware transcoding requires FFmpeg. External playback requires mpv.",
   "codecPlaybackFailed": "Codec playback failed",
   "playbackNetworkError": "Network error",

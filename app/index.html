@@ -141,6 +141,14 @@
         border:1px solid var(--border); box-shadow:var(--shadow-lg);
         animation:modalIn .16s ease;
       }
+      .modal-overlay--form { backdrop-filter:none; }
+      .modal-overlay--form .modal-box {
+        max-width:calc(100% - 32px); max-height:calc(100% - 32px);
+        overflow:auto; overscroll-behavior:contain; scrollbar-gutter:stable;
+        contain:layout; animation:none;
+      }
+      .modal-overlay--form :is(input, select, button) { transition:none; }
+      .modal-overlay--form button:hover:not(:disabled) { transform:none; }
       .modal-box h3{ margin:0 0 14px 0; font-size:15px; font-weight:700; }
       /* Scrollbar styling */
       ::-webkit-scrollbar { width:7px; height:7px; }

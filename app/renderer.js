@@ -1,4 +1,5 @@
 import { isHls, readPlaylist, streamUrl } from './parsers.mjs';
+import { streamHeaders } from './stream-headers.mjs';
 
 console.log('🚀 [RENDERER] 렌더러 파일 로드됨');
 console.log('Window innerHeight:', window.innerHeight);
@@ -97,9 +98,8 @@ const HLS_BASE_DELAY_MS = 1500;
 
 function playbackPreferences() {
   return {
-    mode: localStorage.getItem('playbackMode') || 'auto',
-    hardware: localStorage.getItem('hevcHardware') !== '0',
-    mpvFallback: localStorage.getItem('mpvFallback') === '1'
+    mode: localStorage.getItem('playbackMode') === 'mpv' ? 'mpv' : 'internal',
+    hardware: localStorage.getItem('hevcHardware') !== '0'
   };
 }
 
@@ -227,7 +227,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 async function showSettingsModal() {
   const settings = await window.electronAPI.settingsGet().catch(()=> ({}));
-  const modal = document.createElement('div'); modal.className = 'modal-overlay';
+  const modal = document.createElement('div'); modal.className = 'modal-overlay modal-overlay--form';
   const body = document.createElement('div'); body.className = 'modal-box'; body.style.width='420px';
   const title = document.createElement('h3'); title.textContent = t('settings'); body.appendChild(title);
 
@@ -407,7 +407,6 @@ async function showSettingsModal() {
   const modeLabel = document.createElement('label');
   modeLabel.textContent = t('playbackMode', 'Playback mode');
   const modeSelect = document.createElement('select');
-  modeSelect.add(new Option(t('playbackAuto', 'Automatic'), 'auto'));
   modeSelect.add(new Option(t('playbackInternal', 'Prefer internal player'), 'internal'));
   modeSelect.add(new Option(t('playbackMpv', 'Prefer external mpv'), 'mpv'));
   modeSelect.value = prefs.mode;
@@ -425,7 +424,6 @@ async function showSettingsModal() {
     return input;
   };
   const hardwareChk = playbackToggle(t('hevcHardware', 'HEVC hardware transcoding'), prefs.hardware);
-  const mpvFallbackChk = playbackToggle(t('mpvFallback', 'Allow automatic external mpv fallback'), prefs.mpvFallback);
   const dependencies = document.createElement('small');
   dependencies.style.color = 'var(--text-muted)';
   dependencies.textContent = t('playbackDependencies',
@@ -460,7 +458,6 @@ async function showSettingsModal() {
     localStorage.setItem('externalPlayerPath', playerPathInput.value.trim() || '');
     localStorage.setItem('playbackMode', modeSelect.value);
     localStorage.setItem('hevcHardware', hardwareChk.checked ? '1' : '0');
-    localStorage.setItem('mpvFallback', mpvFallbackChk.checked ? '1' : '0');
     // 재설정 자동 갱신 타이머
     scheduleAutoRefresh();
     scheduleAutoEPGRefresh();
@@ -520,6 +517,7 @@ function toggleFav(ch) {
         tvgId: ch.tvgId || '',
         logo: ch.logo || '',
         streamType: ch.streamType,
+        headers: ch.headers,
         description: ch.description,
         country: ch.country,
         number: ch.number,
@@ -541,7 +539,7 @@ function toggleFav(ch) {
 
 async function showUrlModal() {
   const modal = document.createElement('div');
-  modal.className = 'modal-overlay';
+  modal.className = 'modal-overlay modal-overlay--form';
   const body = document.createElement('div'); body.className = 'modal-box'; body.style.width='520px';
   const title = document.createElement('h3'); title.textContent = `${t('addPlaylist')} (M3U / JSON)`; body.appendChild(title);
 
@@ -551,9 +549,19 @@ async function showUrlModal() {
   curDiv.textContent = info ? `${t('currentPlaying')}: ${info.name || info.group || ''}` : t('currentPlaying') + ' ' + t('none');
   body.appendChild(curDiv);
 
-  const urlInput = document.createElement('input'); urlInput.placeholder = t('url'); urlInput.style.width='100%'; urlInput.style.marginBottom='8px'; body.appendChild(urlInput);
+  const urlInput = document.createElement('input');
+  urlInput.placeholder = t('url');
+  urlInput.inputMode = 'url';
+  urlInput.spellcheck = false;
+  urlInput.autocomplete = 'off';
+  urlInput.setAttribute('autocorrect', 'off');
+  urlInput.style.width = '100%';
+  urlInput.style.marginBottom = '8px';
+  body.appendChild(urlInput);
   const nameInput = document.createElement('input'); nameInput.placeholder = t('name'); nameInput.style.width='100%'; nameInput.style.marginBottom='8px'; body.appendChild(nameInput);
-  const epgUrlInput = document.createElement('input'); epgUrlInput.placeholder = t('epgUrl'); epgUrlInput.style.width='100%'; epgUrlInput.style.marginBottom='8px'; body.appendChild(epgUrlInput);
+  const epgUrlInput = urlInput.cloneNode(false);
+  epgUrlInput.placeholder = t('epgUrl');
+  body.appendChild(epgUrlInput);
   const addBtn = document.createElement('button'); addBtn.textContent = t('load'); addBtn.className='primary'; addBtn.style.width='100%';
   addBtn.onclick = async () => {
     const url = urlInput.value.trim(); if (!url) return alert(t('alerts.enterUrl'));
@@ -1281,6 +1289,7 @@ function renderMainScreen() {
 
   if (!window._playlistShortcutsInstalled) {
     window.addEventListener('keydown', async (e) => {
+      if (e.target instanceof Element && e.target.closest('.modal-overlay--form')) return;
       const s = e.key.toLowerCase();
       const mod = navigator.platform.includes('Mac') ? e.metaKey : e.ctrlKey;
       if (mod && s === 's') {
@@ -1477,7 +1486,7 @@ function appendChannelDetails(container, channel) {
 }
 
 function playAlternative(channel, alternative) {
-  playChannel({ ...channel, url: alternative.url, streamType: alternative.streamType,
+  playChannel({ ...channel, url: alternative.url, streamType: alternative.streamType, headers: alternative.headers,
     epgUrl: alternative.epgUrl, externalPlayerOnly: alternative.externalPlayerOnly,
     fallbackTvgId: alternative.tvgId });
 }
@@ -1758,7 +1767,15 @@ function startInternal(session, url, format, label, onFailure) {
   if (format === 'hls' && window.Hls?.isSupported()) {
     const buffer = localStorage.getItem('bufferMode') === 'manual'
       ? Number(localStorage.getItem('maxBufferLength')) : 0;
-    hls = new window.Hls(buffer > 0 ? { maxBufferLength: buffer } : {});
+    const config = buffer > 0 ? { maxBufferLength: buffer } : {};
+    if (label === 'Direct' && session.withHeaders) {
+      config.xhrSetup = async (xhr, requestUrl) => {
+        if (!await window.electronAPI.registerPlaybackRequest(session.token, requestUrl)) {
+          throw new Error('Playback request expired');
+        }
+      };
+    }
+    hls = new window.Hls(config);
     hls.on(window.Hls.Events.MANIFEST_PARSED, (event, data) => {
       const codecs = data.levels.map(level => level.videoCodec).filter(Boolean);
       if (codecs.length && codecs.every(value => hevcCodec.test(value))) codec = codecs[0];
@@ -1776,8 +1793,17 @@ function startInternal(session, url, format, label, onFailure) {
     hls.attachMedia(video);
     hls.loadSource(url);
   } else {
-    video.src = url;
-    requestPlay();
+    const load = () => {
+      if (!isActive(session) || failed) return;
+      video.src = url;
+      requestPlay();
+    };
+    if (label === 'Direct' && session.withHeaders) {
+      window.electronAPI.registerPlaybackRequest(session.token, url).then(registered => {
+        if (registered) load();
+        else fail('network', 'Invalid stream URL');
+      }).catch(() => fail('network', 'Request headers unavailable'));
+    } else load();
   }
 }
 
@@ -1818,7 +1844,6 @@ async function startConverted(session, mode, onFailure) {
 async function recoverCodec(session, detail, codec) {
   if (!isActive(session)) return;
   const prefs = session.preferences;
-  const externalAllowed = prefs.mode === 'auto' && prefs.mpvFallback;
   let error = detail;
   if (!session.remuxTried && hvc1Supported(codec)) {
     session.remuxTried = true;
@@ -1841,10 +1866,6 @@ async function recoverCodec(session, detail, codec) {
       });
       return;
     } catch (failure) { error = failure.message; }
-  }
-  if (externalAllowed && !session.mpvTried && isActive(session)) {
-    session.mpvTried = true;
-    try { await playMpv(session); return; } catch (failure) { error = failure.message; }
   }
   if (isActive(session)) playbackStatus(`${t('codecPlaybackFailed', 'Codec playback failed')} · ${error}`, true);
 }
@@ -1888,14 +1909,16 @@ async function updatePlaybackEpg(session) {
 async function playChannel(channel) {
   if (!streamUrl(channel?.url)) return;
   const previous = activePlayback;
-  const session = { token: crypto.randomUUID(), channel, preferences: playbackPreferences(), directAttempts: 0 };
+  const headers = streamHeaders(channel.headers);
+  const session = { token: crypto.randomUUID(), channel, preferences: playbackPreferences(),
+    directAttempts: 0, withHeaders: Object.keys(headers).length > 0 };
   activePlayback = session;
   clearTimeout(previous?.retry);
   if (previous) clearVideo(previous);
   currentPlayingUrl = channel.url;
   updateActiveChannelHighlight();
   document.getElementById('epg').textContent = '';
-  await window.electronAPI.beginPlayback(session.token);
+  await window.electronAPI.beginPlayback(session.token, headers);
   if (!isActive(session)) return;
   updatePlaybackEpg(session).catch(() => {});
 
@@ -1904,7 +1927,6 @@ async function playChannel(channel) {
   if (legacyExternal && await playLegacyExternal(session)) return;
   if (!isActive(session)) return;
   if (session.preferences.mode === 'mpv') {
-    session.mpvTried = true;
     try { await playMpv(session); return; }
     catch (error) { if (isActive(session)) showToast(error.message, 'error'); }
   }

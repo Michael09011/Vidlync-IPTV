@@ -29,6 +29,21 @@ test('M3U keeps channel attributes, relative URLs, signed HLS URLs, and plain UR
   assert.equal(readPlaylist('https://example.test/raw').channels[0].name, 'item 1');
 });
 
+test('M3U keeps supported playback hints per channel and rejects unsafe values', () => {
+  const { channels } = readPlaylist([
+    '#EXTM3U',
+    '#EXTINF:-1 http-user-agent="First Agent",First',
+    '#EXTVLCOPT:http-referrer=https://provider.test/watch#section',
+    '#EXTVLCOPT:http-user-agent=Override Agent',
+    '#EXTVLCOPT:http-cookie=secret',
+    'https://example.test/first.m3u8',
+    '#EXTINF:-1 http-referer="https://name:secret@provider.test",Second',
+    'https://example.test/second.m3u8'
+  ].join('\n'));
+  assert.deepEqual(channels[0].headers, { userAgent: 'Override Agent', referer: 'https://provider.test/watch' });
+  assert.deepEqual(channels[1].headers, {});
+});
+
 test('JSON validates its structure, skips invalid records, and retains unavailable TV channels', () => {
   assert.throws(() => readPlaylist('{"channels":['), /Invalid JSON/);
   assert.throws(() => readPlaylist('{"channels":42}'), /channels array/);

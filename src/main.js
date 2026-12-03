@@ -87,11 +87,18 @@ loadPlaylists();
 
 const conversion = new StreamConversion();
 let playbackToken;
+let playbackOwner;
+let playbackHeaders = {};
+const playbackRequests = new Set();
+const headerValidator = import('../app/stream-headers.mjs');
 let pendingCleanup = Promise.resolve();
 let externalProcess;
 
 function stopPlayback() {
   playbackToken = undefined;
+  playbackOwner = undefined;
+  playbackHeaders = {};
+  playbackRequests.clear();
   const external = externalProcess;
   externalProcess = undefined;
   const stopping = [pendingCleanup, conversion.stop(), stopMpv(), stopChild(external)];
@@ -108,11 +115,23 @@ function stopChild(child) {
   });
 }
 
-ipcMain.handle('playback:begin', async (event, token) => {
+ipcMain.handle('playback:begin', async (event, token, inputHeaders) => {
   if (typeof token !== 'string' || token.length > 64) return;
+  const { streamHeaders } = await headerValidator;
   const cleanup = stopPlayback();
   playbackToken = token;
+  playbackOwner = event.sender?.id;
+  playbackHeaders = streamHeaders(inputHeaders);
   await cleanup;
+});
+
+ipcMain.handle('playback:request-headers', async (event, token, input) => {
+  const url = (await playlistParser).playlistUrl(input).split('#')[0];
+  if (!url || playbackToken !== token || event.sender?.id !== playbackOwner) return false;
+  playbackRequests.delete(url);
+  playbackRequests.add(url);
+  if (playbackRequests.size > 512) playbackRequests.delete(playbackRequests.values().next().value);
+  return true;
 });
 
 ipcMain.handle('start-ffmpeg-stream', async (event, token, input, mode) => {
@@ -122,7 +141,7 @@ ipcMain.handle('start-ffmpeg-stream', async (event, token, input, mode) => {
     if (!isCurrent() || !url || !['legacy', 'remux', 'hardware'].includes(mode) ||
         !/^(?:https?|rtmps?|rtp|udp):/i.test(url)) throw new Error('지원하지 않는 변환 요청입니다');
     await pendingCleanup;
-    return { ok: true, ...await conversion.start(url, mode, isCurrent) };
+    return { ok: true, ...await conversion.start(url, mode, isCurrent, playbackHeaders) };
   } catch (error) {
     return { ok: false, error: error.message };
   }
@@ -427,6 +446,19 @@ function registerSessionHooks() {
           } catch (e) { continue; }
         }
       } catch (e) {}
+      if (details.webContentsId === playbackOwner && playbackRequests.has(details.url) &&
+          ['xhr', 'media'].includes(details.resourceType)) {
+        for (const [key, value] of Object.entries({
+          'User-Agent': playbackHeaders.userAgent,
+          Referer: playbackHeaders.referer
+        })) {
+          if (!value) continue;
+          for (const existing of Object.keys(details.requestHeaders)) {
+            if (existing.toLowerCase() === key.toLowerCase()) delete details.requestHeaders[existing];
+          }
+          details.requestHeaders[key] = value;
+        }
+      }
       callback({ requestHeaders: details.requestHeaders });
     });
   } catch (e) {
